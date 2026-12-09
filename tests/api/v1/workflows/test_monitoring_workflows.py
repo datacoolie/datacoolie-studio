@@ -65,6 +65,55 @@ def test_latest_status_old_etag_returns_new_publication_after_candidate_swap(
         assert client.get(endpoint, headers={"If-None-Match": current_etag}).status_code == 304
 
 
+def test_latest_status_old_etag_returns_new_runs_after_log_source_uri_change(
+    studio_project_factory, tmp_path
+):
+    from fastapi.testclient import TestClient
+
+    from datacoolie_studio.main import app
+    from tests.support.v6_fixture import deepcopy_v6_rows
+
+    log_roots = {}
+    for run_id in ("before", "after"):
+        root = tmp_path / run_id
+        log_roots[run_id] = root
+        partition = root / "execution_logs" / "dataflow_run_log" / "2026-11-01"
+        partition.mkdir(parents=True)
+        row = deepcopy_v6_rows("dataflow_snapshot.json")[0]
+        row.update(dataflow_id="fixture-flow", dataflow_run_id=run_id)
+        (partition / "dataflow_runs.json").write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+    environment_id = studio_project_factory().environment_id
+    sources_url = f"/api/v1/environments/{environment_id}/log-sources"
+    status_url = f"/api/v1/environments/{environment_id}/monitoring/latest-status"
+    with closing(TestClient(app)) as client:
+        created = client.post(sources_url, json={"uri": str(log_roots["before"]), "label": "logs"})
+        assert created.status_code == 200, created.text
+        source_id = created.json()["id"]
+        source_url = f"{sources_url}/{source_id}"
+
+        def refresh():
+            response = client.post(f"{source_url}/refresh", json={"mode": "incremental"})
+            assert response.status_code == 200, response.text
+            assert response.json()["sync_execution"]["state"] == "succeeded", response.text
+
+        refresh()
+        before = client.get(status_url)
+        assert before.status_code == 200, before.text
+        assert before.json()["latest_by_id"]["fixture-flow"]["dataflow_run_id"] == "before"
+
+        updated = client.patch(source_url, json={"uri": str(log_roots["after"])})
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["id"] == source_id
+        refresh()
+
+        after = client.get(status_url, headers={"If-None-Match": before.headers["etag"]})
+        assert after.status_code == 200, after.text
+        assert after.json()["latest_by_id"]["fixture-flow"]["dataflow_run_id"] == "after"
+        assert after.headers["etag"] != before.headers["etag"]
+        assert client.get(status_url, headers={"If-None-Match": after.headers["etag"]}).status_code == 304
+
+
 def test_monitoring_page_etag_and_body_share_admission_during_manifest_commit(
     studio_project_factory, tmp_path, monkeypatch
 ):

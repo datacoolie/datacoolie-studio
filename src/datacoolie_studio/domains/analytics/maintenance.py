@@ -194,26 +194,34 @@ def purge_source_ids(source_ids: list[int]) -> dict[str, int]:
                 schema.FILTER_VALUES_TABLE,
                 unique_ids,
             )
-            for table_name in (schema.CACHE_SOURCES_TABLE,):
-                row_maintenance.delete_rows_by_source_ids(
-                    conn,
-                    table_name,
-                    unique_ids,
-                    source_column="source_id",
-                )
             from datacoolie_studio.domains.analytics import publication
             from datacoolie_studio.domains.analytics.serving_facts import (
                 MONITORING_DATAFLOW_FACTS_TABLE, MONITORING_JOB_FACTS_TABLE,
             )
             if compatible:
+                removed_generations = conn.execute(
+                    f"""
+                    DELETE FROM {schema.CACHE_SOURCES_TABLE}
+                    WHERE source_id IN (SELECT unnest(?::BIGINT[]))
+                    RETURNING generation
+                    """,
+                    [unique_ids],
+                ).fetchall()
                 publication.publish_generation(
                     conn,
                     dataflow_column_types=schema.DATAFLOW_COLUMN_TYPES,
                     job_column_types=schema.JOB_COLUMN_TYPES,
                     published_at=utc_now(),
                     source_ids=unique_ids,
+                    generation_floor=max((int(row[0] or 0) for row in removed_generations), default=0),
                 )
             else:
+                row_maintenance.delete_rows_by_source_ids(
+                    conn,
+                    schema.CACHE_SOURCES_TABLE,
+                    unique_ids,
+                    source_column="source_id",
+                )
                 # Legacy caches remain rebuild-required; purge physical derived
                 # rows without claiming that the old schema is current.
                 for table_name in (MONITORING_DATAFLOW_FACTS_TABLE, MONITORING_JOB_FACTS_TABLE):

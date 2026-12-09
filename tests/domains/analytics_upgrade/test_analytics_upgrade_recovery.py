@@ -159,6 +159,8 @@ def test_same_schema_repairs_only_missing_source(
         source_id=healthy_id,
         schema_version=schema.ANALYTICS_SCHEMA_VERSION,
     )
+    with duckdb.connect(str(analytics_path), read_only=True) as connection:
+        previous_generation = connection.execute("SELECT generation FROM etl_analytics_meta").fetchone()[0]
     monkeypatch.setattr(upgrade, "analytics_database_path", lambda: analytics_path)
     real_refresh = upgrade.refresh_log_source_cache
     refreshed_ids: list[int] = []
@@ -195,7 +197,7 @@ def test_same_schema_repairs_only_missing_source(
         )
     assert cached_sources == [healthy_id, missing_id]
     assert generations[healthy_id] == 1
-    assert generations[missing_id] == 1
+    assert generations[missing_id] == previous_generation + 1
     assert job_rows_by_source[healthy_id] == 1
     assert job_rows_by_source[missing_id] == 1
     assert not analytics_path.with_name("analytics.candidate.duckdb").exists()

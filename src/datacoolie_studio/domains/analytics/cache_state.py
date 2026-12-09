@@ -84,7 +84,13 @@ def mark_cache_source(conn, source_id: int, *, refreshed_at: datetime) -> None:
         f"SELECT generation FROM {schema.CACHE_SOURCES_TABLE} WHERE source_id = ?",
         [source_id],
     ).fetchone()
-    generation = int(current[0] or 0) + 1 if current is not None else 1
+    if current is None:
+        # A purge removes the source marker but retains its generation in the
+        # database counter. Start above that counter when the source returns.
+        current = conn.execute(
+            f"SELECT generation FROM {schema.ANALYTICS_META_TABLE} WHERE singleton_id = 1"
+        ).fetchone()
+    generation = int(current[0] or 0) + 1
     conn.execute(
         f"DELETE FROM {schema.CACHE_SOURCES_TABLE} WHERE source_id = ?",
         [source_id],

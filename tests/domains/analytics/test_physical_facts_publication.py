@@ -5,7 +5,7 @@ import json
 import duckdb
 import pytest
 
-from datacoolie_studio.domains.analytics import maintenance, publication, schema
+from datacoolie_studio.domains.analytics import access, cache_state, maintenance, publication, schema, store
 from datacoolie_studio.domains.analytics.serving_facts import validate_monitoring_serving_facts
 from tests.support.monitoring_fixture import build_analytics_fixture
 from tests.support.v6_records import native_record
@@ -39,10 +39,35 @@ def test_source_purge_publishes_matching_facts_and_generation(tmp_path, monkeypa
         _validate(conn)
 
 
+def test_source_purge_recreation_preserves_high_water_and_sibling_token(studio_paths):
+    path = studio_paths.analytics_path
+    build_analytics_fixture(path, source_ids=[7, 8, 9], dataflow_rows=20)
+    with duckdb.connect(str(path)) as conn:
+        # Resumed older candidates can have source counters beyond the singleton.
+        conn.execute("UPDATE etl_cache_sources SET generation = 30 WHERE source_id = 7")
+        conn.execute("UPDATE etl_cache_sources SET generation = 12 WHERE source_id = 9")
+    sibling_token = access.materialization_token([8])
+
+    maintenance.purge_source_ids([7, 9])
+    assert ":unavailable:incomplete_sources:" in access.materialization_token([7])
+    with access.connect_read_snapshot(path) as conn:
+        assert cache_state.analytics_meta(conn)["generation"] == 30
+        assert cache_state.cache_source_generations(conn) == {8: 1}
+
+    for source_id in (7, 9):
+        result = store.publish_rows(source_id, [], [], [], [], database_path=path)
+        assert result["published"], result["errors"]
+    with access.connect_read_snapshot(path) as conn:
+        assert cache_state.cache_source_generations(conn) == {7: 31, 8: 1, 9: 32}
+    assert access.materialization_token([8]) == sibling_token
+
+
 def test_source_purge_validation_failure_rolls_back_sources_facts_and_generation(tmp_path, monkeypatch):
     path = tmp_path / 'analytics.duckdb'
     build_analytics_fixture(path, source_ids=[7, 8], dataflow_rows=20)
     monkeypatch.setattr(maintenance, 'analytics_database_path', lambda: path)
+    with duckdb.connect(str(path)) as conn:
+        conn.execute("UPDATE etl_cache_sources SET generation = 30 WHERE source_id = 7")
     before = _digest(path)
     def reject(*args, **kwargs):
         raise RuntimeError('injected publish rejection')
