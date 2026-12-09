@@ -371,6 +371,7 @@ def get_monitoring_page(
     uses_identity = page == "maintenance" or filters.get('investigateKind') == 'physical_destination'
     with analytics_reader(paths) as analytics_context:
         identity_request = DestinationIdentityRequest.capture(session, environment_id, analytics_context) if uses_identity else None
+        admission = source_repository.monitoring_admission(session, paths)
         cache_key = monitoring_page_cache_key(
             session,
             environment_id=environment_id,
@@ -380,6 +381,7 @@ def get_monitoring_page(
             timezone_label=timezone_context["timezone"],
             input_fingerprint=analytics_context[2] if analytics_context is not None else None,
             identity_version=identity_request.version if identity_request is not None else None,
+            admission=admission,
         )
         etag = monitoring_page_etag(cache_key)
         cache_headers = {"ETag": etag, "Cache-Control": "private, must-revalidate"}
@@ -400,6 +402,7 @@ def get_monitoring_page(
             cache_key=cache_key,
             analytics_context=analytics_context,
             identity_request=identity_request,
+            admission=admission,
         )
     return exact_metric_transport(public_monitoring_page(page, payload))
 

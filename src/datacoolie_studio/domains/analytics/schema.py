@@ -328,7 +328,8 @@ def ensure_analytics_meta_table(conn) -> None:
           schema_version INTEGER NOT NULL,
           generation BIGINT NOT NULL,
           build_state VARCHAR NOT NULL,
-          published_at TIMESTAMPTZ
+          published_at TIMESTAMPTZ,
+          publication_id UUID DEFAULT uuid()
         )
         """
     )

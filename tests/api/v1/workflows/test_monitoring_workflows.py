@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from threading import Event
 
@@ -12,6 +13,118 @@ from tests.api.v1.api_support import (
     SAMPLE_LOGS,
     _source_status,
 )
+
+
+def test_latest_status_old_etag_returns_new_publication_after_candidate_swap(
+    studio_paths, studio_project_factory, tmp_path
+):
+    import duckdb
+    from fastapi.testclient import TestClient
+
+    from datacoolie_studio.db.models import EnvironmentSource
+    from datacoolie_studio.db.session import create_session
+    from datacoolie_studio.domains.analytics import cache_state, publication, schema
+    from datacoolie_studio.main import app
+    from tests.support.monitoring_fixture import build_analytics_fixture
+
+    environment_id = studio_project_factory().environment_id
+    with create_session() as session:
+        source = EnvironmentSource(environment_id=environment_id, source_kind="logs", uri=str(tmp_path))
+        session.add(source)
+        session.flush()
+        source_id = source.id
+        session.commit()
+
+    live = studio_paths.analytics_path
+    candidate = analytics_access.candidate_path(live)
+    revisions = []
+    for path, rows in ((live, 5), (candidate, 10)):
+        build_analytics_fixture(path, source_ids=[source_id], dataflow_rows=rows)
+        with duckdb.connect(str(path)) as conn:
+            # Exercise databases built by a version that had no publication ID.
+            conn.execute(f"ALTER TABLE {schema.ANALYTICS_META_TABLE} DROP COLUMN IF EXISTS publication_id")
+            revisions.append((cache_state.analytics_meta(conn), cache_state.cache_source_generations(conn)))
+    assert revisions[0] == revisions[1]
+    publication.validate_analytics_candidate(candidate, [source_id])
+
+    endpoint = f"/api/v1/environments/{environment_id}/monitoring/latest-status"
+    with closing(TestClient(app)) as client:
+        before = client.get(endpoint)
+        assert before.status_code == 200, before.text
+        previous_etag = before.headers["etag"]
+        assert len(before.json()["latest_by_id"]) == 5
+
+        analytics_access.swap_candidate(candidate, live)
+
+        after = client.get(endpoint, headers={"If-None-Match": previous_etag})
+        assert after.status_code == 200, after.text
+        assert len(after.json()["latest_by_id"]) == 10
+        assert set(before.json()["latest_by_id"]) < set(after.json()["latest_by_id"])
+        current_etag = after.headers["etag"]
+        assert current_etag != previous_etag
+        assert client.get(endpoint, headers={"If-None-Match": current_etag}).status_code == 304
+
+
+def test_monitoring_page_etag_and_body_share_admission_during_manifest_commit(
+    studio_project_factory, tmp_path, monkeypatch
+):
+    from fastapi.testclient import TestClient
+
+    from datacoolie_studio.api.v1.routes import monitoring
+    from datacoolie_studio.db.models import EnvironmentSource, LogFileManifest
+    from datacoolie_studio.db.session import create_session
+    from datacoolie_studio.domains.monitoring.page_contracts import RESPONSE_VERSION
+    from datacoolie_studio.domains.read_models.cache import fingerprint
+    from datacoolie_studio.main import app
+
+    environment_id = studio_project_factory().environment_id
+    with create_session() as session:
+        source = EnvironmentSource(environment_id=environment_id, source_kind="logs", uri=str(tmp_path))
+        session.add(source)
+        session.flush()
+        manifest = LogFileManifest(
+            source_id=source.id,
+            file_uri=str(tmp_path / "runs.jsonl"),
+            file_kind="dataflow_json",
+            revision_json="{}",
+            status="ok",
+            admission_summary_json=json.dumps({"admitted": 1, "excluded": 0}),
+        )
+        session.add(manifest)
+        session.flush()
+        manifest_id = manifest.id
+        session.commit()
+
+    cache_key = monitoring.monitoring_page_cache_key
+    captured_keys = []
+
+    def commit_after_key_capture(*args, **kwargs):
+        key = cache_key(*args, **kwargs)
+        captured_keys.append(key)
+        if len(captured_keys) == 1:
+            with create_session() as session:
+                manifest = session.get(LogFileManifest, manifest_id)
+                manifest.admission_summary_json = json.dumps({"admitted": 1, "excluded": 2})
+                session.commit()
+        return key
+
+    monkeypatch.setattr(monitoring, "monitoring_page_cache_key", commit_after_key_capture)
+    endpoint = f"/api/v1/environments/{environment_id}/monitoring/pages/overview?range=all"
+    with closing(TestClient(app)) as client:
+        before = client.get(endpoint)
+        assert before.status_code == 200, before.text
+        assert before.headers["etag"] == monitoring.monitoring_page_etag(captured_keys[0])
+        assert before.json()["log_admission"]["excluded"] == "0"
+        assert all(error["code"] != "unsupported_log_schema" for error in before.json().get("errors", []))
+
+        after = client.get(endpoint, headers={"If-None-Match": before.headers["etag"]})
+        assert after.status_code == 200, after.text
+        assert after.headers["etag"] != before.headers["etag"]
+        assert after.json()["log_admission"]["excluded"] == "2"
+        assert any(error["code"] == "unsupported_log_schema" for error in after.json()["errors"])
+        legacy_etag = f'"{fingerprint([*captured_keys[-1].identity, RESPONSE_VERSION])}"'
+        assert client.get(endpoint, headers={"If-None-Match": legacy_etag}).status_code == 200
+        assert client.get(endpoint, headers={"If-None-Match": after.headers["etag"]}).status_code == 304
 
 
 def test_latest_status_etag_and_response_share_snapshot_during_publication(

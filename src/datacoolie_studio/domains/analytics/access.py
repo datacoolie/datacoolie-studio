@@ -121,9 +121,9 @@ def swap_candidate(
     on_rollback_retained: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any] | None:
     """Replace a cache only after validation and managed-reader drain."""
-    if not candidate_path.exists():
-        raise RuntimeError("Analytics rebuild candidate is missing")
     with analytics_connections.exclusive_maintenance():
+        if not candidate_path.exists():
+            raise RuntimeError("Analytics rebuild candidate is missing")
         rollback = None
         if live_path.exists():
             # Managed connections wait for maintenance to finish. This owner
@@ -148,6 +148,11 @@ def swap_candidate(
             rollback = {"path": str(retained), "sha256": digest, **meta}
             if on_rollback_retained is not None:
                 on_rollback_retained(rollback)
+        # Persist the new identity inside the candidate file before it becomes
+        # live so recovery and later readers see it with the published rows.
+        with closing(duckdb.connect(str(candidate_path))) as candidate:
+            cache_state.assign_candidate_publication_id(candidate)
+            candidate.execute("CHECKPOINT")
         candidate_path.replace(live_path)
         live_wal = Path(f"{live_path}.wal")
         candidate_wal = Path(f"{candidate_path}.wal")
@@ -227,7 +232,7 @@ def materialization_token_from_connection(
                 reason="schema_mismatch",
             )
     with timed_stage("reader_metadata"):
-        meta = cache_state.analytics_meta(conn)
+        meta = cache_state.analytics_meta(conn, include_publication_id=True)
         source_generations = cache_state.cache_source_generations(conn)
         missing_source_ids = sorted(set(enabled_source_ids).difference(source_generations))
         if (
@@ -245,7 +250,7 @@ def materialization_token_from_connection(
         return (
             f"analytics-v{schema.ANALYTICS_SCHEMA_VERSION}:"
             + fingerprint[:16]
-            + ":"
+            + f":{meta['publication_id'] or 'legacy'}:"
             + ",".join(
                 f"{source_id}:{source_generations[source_id]}"
                 for source_id in enabled_source_ids

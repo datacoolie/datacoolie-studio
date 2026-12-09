@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import duckdb
 import pytest
 
-from datacoolie_studio.domains.analytics import access, maintenance, publication, schema
+from datacoolie_studio.domains.analytics import access, cache_state, maintenance, publication, schema
 from datacoolie_studio.domains.analytics.errors import AnalyticsRebuildRequired
 from datacoolie_studio.domains.analytics_upgrade.recovery import analytics_swap_completed
 from tests.support.monitoring_fixture import build_analytics_fixture
@@ -112,6 +112,13 @@ def test_live_reader_admission_waits_for_file_maintenance(studio_paths, monkeypa
     build_analytics_fixture(live, source_ids=[7], dataflow_rows=5)
     if operation == "swap":
         build_analytics_fixture(candidate, source_ids=[7], dataflow_rows=10)
+        with duckdb.connect(str(live), read_only=True) as conn:
+            publication_id = cache_state.analytics_meta(conn, include_publication_id=True)["publication_id"]
+        assert publication_id is not None
+        with duckdb.connect(str(candidate)) as conn:
+            # A candidate copied from live can keep the prior publication ID.
+            conn.execute(f"UPDATE {schema.ANALYTICS_META_TABLE} SET publication_id = ?", [publication_id])
+            assert access.materialization_token_from_connection(conn, [7]) == access.materialization_token([7])
         publication.validate_analytics_candidate(candidate, [7])
 
     draining = Event()
@@ -144,7 +151,7 @@ def test_live_reader_admission_waits_for_file_maintenance(studio_paths, monkeypa
         ThreadPoolExecutor(max_workers=1, thread_name_prefix="cache-maintenance") as maintenance_thread,
         ThreadPoolExecutor(max_workers=1, thread_name_prefix="queued-reader") as reader_thread,
     ):
-        with access.reader([7]) as (old, _, _):
+        with access.reader([7]) as (old, _, old_token):
             assert count(old) == 5
             changing = maintenance_thread.submit(maintain)
             assert draining.wait(15)
@@ -161,9 +168,11 @@ def test_live_reader_admission_waits_for_file_maintenance(studio_paths, monkeypa
         assert not live.exists()
     else:
         assert observed == 10
+        assert token != old_token
         retained = Path(result["path"])
         assert hashlib.sha256(retained.read_bytes()).hexdigest() == result["sha256"]
         with duckdb.connect(str(retained), read_only=True) as before:
             assert count(before) == 5
+            assert access.materialization_token_from_connection(before, [7]) == old_token
         upgrade = SimpleNamespace(state="publishing", candidate_path=str(candidate))
         assert analytics_swap_completed(live, upgrade)

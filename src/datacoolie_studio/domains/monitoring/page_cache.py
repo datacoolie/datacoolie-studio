@@ -51,7 +51,11 @@ def monitoring_page(
     cache_key: ResultCacheKey | None = None,
     analytics_context: tuple[Any, list[int], str] | None = None,
     identity_request=None,
+    *,
+    admission: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    if cache_key is not None and admission is None:
+        raise ValueError("A precomputed Monitoring page cache key requires its captured admission")
     resolved_environment_id = environment_id or (getattr(paths[0], "environment_id", None) if paths else None)
     needs_identity = page == 'maintenance' or (filters or {}).get('investigateKind') == 'physical_destination'
     if session is not None and resolved_environment_id is not None and analytics_context is None:
@@ -59,9 +63,12 @@ def monitoring_page(
             return monitoring_page(
                 paths, page, filters, session, timezone_info, timezone_label,
                 timezone_source, resolved_environment_id, None, context, identity_request,
+                admission=admission,
             )
     if session is not None and resolved_environment_id is not None:
         assert analytics_context is not None
+        if admission is None:
+            admission = monitoring_admission(session, paths)
         if needs_identity and identity_request is None:
             from datacoolie_studio.domains.monitoring.identity_context import DestinationIdentityRequest
             identity_request = DestinationIdentityRequest.capture(session, resolved_environment_id, analytics_context)
@@ -74,6 +81,7 @@ def monitoring_page(
             timezone_label=timezone_label or "UTC",
             input_fingerprint=analytics_context[2],
             identity_version=identity_request.version if identity_request is not None else None,
+            admission=admission,
         )
         provider = result_cache_provider()
         def produce() -> dict[str, Any]:
@@ -161,7 +169,7 @@ def monitoring_page(
                     )
         if identity_request is not None:
             identity_request.assert_current()
-        return _with_admission(payload, monitoring_admission(session, paths))
+        return _with_admission(payload, admission)
     return build_monitoring_page(
         paths,
         page,
@@ -185,6 +193,7 @@ def monitoring_page_cache_key(
     now: datetime | None = None,
     input_fingerprint: str | None = None,
     identity_version: str | None = None,
+    admission: dict[str, Any] | None = None,
 ) -> ResultCacheKey:
     if page not in MONITORING_PAGES:
         raise ValueError(f"Unknown Monitoring page: {page}")
@@ -195,7 +204,8 @@ def monitoring_page_cache_key(
         parameters_fingerprint=fingerprint(parameters),
         input_fingerprint=fingerprint([
             input_fingerprint or monitoring_input_fingerprint(session, paths),
-            monitoring_admission(session, paths), identity_version,
+            admission if admission is not None else monitoring_admission(session, paths),
+            identity_version,
         ]),
         producer_version={
             "jobs": JOBS_PAGE_PRODUCER_VERSION,
@@ -376,7 +386,8 @@ def _with_admission(payload: dict[str, Any], admission: dict) -> dict[str, Any]:
 
 
 def monitoring_page_etag(key: ResultCacheKey) -> str:
-    return f'"{fingerprint([*key.identity, RESPONSE_VERSION])}"'
+    # Retire validators issued when the response could read admission twice.
+    return f'"{fingerprint([*key.identity, RESPONSE_VERSION, "admission-snapshot"])}"'
 
 
 def canonical_parameters(
