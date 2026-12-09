@@ -4,6 +4,9 @@ Studio is a local-first modular monolith. The Python launcher serves one
 FastAPI application with a packaged React SPA. A single Studio process owns the
 local analytics database and its background refresh and rebuild lifecycle.
 
+The [architecture closure report](architecture-closure.md) records measured
+scale limits and the reasons for keeping or changing the reviewed paths.
+
 | Path | Responsibility |
 | --- | --- |
 | [Launcher and application](../src/datacoolie_studio/main.py) | Process ownership, startup recovery, background worker shutdown, HTTP boundary and static delivery |
