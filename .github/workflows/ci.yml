@@ -19,6 +19,7 @@ permissions:
 
 jobs:
   platform-smoke:
+    if: ${{ inputs.ref == '' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:

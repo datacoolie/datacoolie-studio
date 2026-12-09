@@ -282,6 +282,7 @@ Run the backend directly from `src`. This assumes the active Python environment 
 $env:PYTHONPATH = "$PWD\src"
 python -m uvicorn datacoolie_studio.main:app `
   --reload `
+  --no-proxy-headers `
   --host 127.0.0.1 `
   --port 8765
 ```

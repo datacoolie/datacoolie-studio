@@ -90,6 +90,7 @@ def test_ci_installs_locked_dependencies_and_keeps_release_checks():
 
 def test_ci_uses_a_locked_platform_smoke_matrix():
     smoke = workflow("ci.yml")["jobs"]["platform-smoke"]
+    assert smoke["if"] == "${{ inputs.ref == '' }}"
     assert smoke["strategy"]["matrix"] == {
         "os": ["ubuntu-24.04", "windows-2025", "macos-15"],
         "python": ["3.11", "3.12"],
