@@ -6,6 +6,12 @@ on:
       tag:
         type: string
         required: true
+      release_commit:
+        type: string
+        required: true
+      distribution_digests:
+        type: string
+        required: true
 
 permissions:
   contents: write
@@ -13,13 +19,33 @@ permissions:
 jobs:
   github-release:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+      # Manual dispatch can target an older tag while running this workflow from main.
+      - uses: actions/checkout@v4
         with:
-          tag_name: ${{ inputs.tag }}
-          name: ${{ inputs.tag }}
-          generate_release_notes: true
-          make_latest: true
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Download verified distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: python-distributions
+          path: dist
+
+      # If this job fails after the PyPI upload, rerun failed jobs to reuse
+      # the successful publish job's digests and the existing CI artifact.
+      - name: Publish matching GitHub Release distributions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          STUDIO_RELEASE_TAG: ${{ inputs.tag }}
+          STUDIO_RELEASE_COMMIT: ${{ inputs.release_commit }}
+          STUDIO_DISTRIBUTION_DIGESTS: ${{ inputs.distribution_digests }}
+        run: python scripts/publish_github_release.py
