@@ -7,6 +7,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import groupby, islice
+from operator import itemgetter
 from types import SimpleNamespace
 from typing import Any
 
@@ -266,7 +267,7 @@ def _log_manifest_context(
     def revision_rows(rows: Iterator, source_id: int) -> Iterator[tuple[str | None, datetime | None]]:
         if digest is None:
             for row in rows:
-                yield row.revision_json, row.last_seen_at
+                yield row[2], row[-1]
             return
 
         # Preserve the existing canonical JSON byte stream without retaining
@@ -274,14 +275,11 @@ def _log_manifest_context(
         digest.update(b'{"manifests":[')
         comma = b""
         while batch := list(islice(rows, _MANIFEST_BATCH_SIZE)):
-            records = [
-                (row.id, row.revision_json, row.row_count, row.status, row.last_seen_at)
-                for row in batch
-            ]
+            records = [row[1:] for row in batch]
             digest.update(comma + _canonical_json(records)[1:-1].encode("utf-8"))
             comma = b","
-            for row in batch:
-                yield row.revision_json, row.last_seen_at
+            for _, revision_json, _, _, last_seen_at in records:
+                yield revision_json, last_seen_at
         observation = observations.get(source_id)
         fields = _canonical_json({
             "pending_changes": observation.pending_changes if observation else None,
@@ -293,7 +291,7 @@ def _log_manifest_context(
 
     summaries = {}
     with session.execute(statement) as result:
-        groups = groupby(result, key=lambda row: row.source_id)
+        groups = groupby(result, key=itemgetter(0))
         current_id, current_rows = next(groups, (None, iter(())))
         for index, source_id in enumerate(log_ids):
             if digest is not None and index:
