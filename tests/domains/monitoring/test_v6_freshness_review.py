@@ -16,7 +16,7 @@ from datacoolie_studio.domains.monitoring.metrics.v6_semantics import (
     read_boundary_adjustment,
     register_freshness_functions,
 )
-from datacoolie_studio.domains.monitoring.metrics.freshness_projections import _freshness_page
+from tests.support.monitoring_reference.freshness_projections import _freshness_page
 from datacoolie_studio.domains.monitoring.metrics.investigation import enrich_dataflow_run_for_investigation
 from datacoolie_studio.domains.monitoring.metrics.overview_projections import _dataflow_watermark_summary
 from datacoolie_studio.domains.monitoring.read_models.freshness import (

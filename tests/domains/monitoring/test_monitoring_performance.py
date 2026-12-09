@@ -4,7 +4,7 @@ import pytest
 
 from pathlib import Path
 
-from datacoolie_studio.domains.monitoring.metrics.performance_projections import _performance_page
+from tests.support.monitoring_reference.performance_projections import _performance_page
 from datacoolie_studio.domains.monitoring.page_service import monitoring_page
 
 from tests.domains.monitoring.monitoring_test_support import (
