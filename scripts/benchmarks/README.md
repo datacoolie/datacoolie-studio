@@ -1,5 +1,38 @@
 # Studio benchmark tools
 
+## Architecture closure at 10K, 100K and 1M
+
+`closure_workloads.py` reuses the registry resource sampler and the Monitoring
+latency helper. It generates a disposable SQLite workspace with the requested
+number of execution manifests and a separate System Log fixture of the same
+size. Use the locked Studio environment for both source revisions. The
+measurement process also needs `psutil` for instrumentation.
+
+```powershell
+$env:PYTHONPATH = "<candidate checkout>/src;<path to benchmark instrumentation>"
+$python = "<locked environment>/Scripts/python.exe"
+$scratch = "<disposable directory>"
+& $python -m scripts.benchmarks.closure_workloads seed 10000 $scratch
+$env:PYTHONPATH = "<baseline checkout>/src;<path to benchmark instrumentation>"
+& $python -m scripts.benchmarks.closure_workloads measure 10000 $scratch --receipt "$scratch/before.json"
+$env:PYTHONPATH = "<candidate checkout>/src;<path to benchmark instrumentation>"
+& $python -m scripts.benchmarks.closure_workloads measure 10000 $scratch --receipt "$scratch/after.json"
+```
+
+Run from the checkout containing the benchmark. Repeat with `100000` and
+`1000000`. Compare the imported source path and payload hashes before comparing
+timings. Context omits only the response clock from the hash. System Log hashes
+the complete first and midpoint pages, including totals and provenance. The
+100K System Log workload uses one file. The other scales use ten files. Files
+have deliberately unordered timestamps.
+
+Context measures the real API in-process with the lifespan disabled. System
+Log measures the domain call before HTTP serialization. The first sample opens
+a fresh process workload and subsequent samples reuse OS caches. The Windows
+process I/O counters include cached reads.
+
+## Other diagnostics
+
 These scripts are developer-run diagnostics, not published `datacoolie-studio` commands.
 Run them from the Studio checkout with the repository-root virtual environment. The scripts
 resolve the package from the checkout; do not use a component-local `.venv` or an implicit

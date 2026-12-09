@@ -80,19 +80,30 @@ def test_tag_publication_requires_the_same_run_verification_artifact():
 
 def test_ci_installs_locked_dependencies_and_keeps_release_checks():
     ci = workflow("ci.yml")
-    for job_name in ci["jobs"]:
-        commands = "\n".join(step.get("run", "") for step in ci["jobs"][job_name]["steps"])
-        assert "uv sync --locked --all-extras" in commands
-        assert "uv run --no-sync python scripts/verify.py" in commands
-        assert "pip install --upgrade" not in commands
     commands = "\n".join(step.get("run", "") for step in ci["jobs"]["release"]["steps"])
+    assert "uv sync --locked --all-extras" in commands
+    assert "uv run --no-sync python scripts/verify.py" in commands
+    assert "pip install --upgrade" not in commands
     assert "npm ci" in commands
     assert "npm run test:lifecycle" in commands
 
 
+def test_ci_uses_a_locked_platform_smoke_matrix():
+    smoke = workflow("ci.yml")["jobs"]["platform-smoke"]
+    assert smoke["strategy"]["matrix"] == {
+        "os": ["ubuntu-24.04", "windows-2025", "macos-15"],
+        "python": ["3.11", "3.12"],
+        "exclude": [{"os": "ubuntu-24.04", "python": "3.11"}],
+    }
+    commands = "\n".join(step.get("run", "") for step in smoke["steps"])
+    assert "uv sync --locked --extra dev" in commands
+    assert "uv run --no-sync python -m pytest" in commands
+    assert "scripts/verify.py release" not in commands
+
+
 def test_ci_runs_backend_once_on_python_311_and_keeps_full_release_scope(script_module_loader):
     ci = workflow("ci.yml")
-    assert set(ci["jobs"]) == {"release"}
+    assert set(ci["jobs"]) == {"release", "platform-smoke"}
     job = ci["jobs"]["release"]
     assert job["runs-on"] == "ubuntu-24.04"
     assert "strategy" not in job
