@@ -7,26 +7,51 @@ from typing import Any
 from datacoolie_studio.domains.analytics import schema
 
 
-def analytics_meta(conn) -> dict[str, Any] | None:
+def analytics_meta(conn, *, include_publication_id: bool = False) -> dict[str, Any] | None:
     """Read the singleton publication state for an analytics database."""
 
-    if not schema.table_exists(conn, schema.ANALYTICS_META_TABLE):
+    columns = schema.table_columns(conn, schema.ANALYTICS_META_TABLE)
+    if not columns:
         return None
+    projection = "schema_version, generation, build_state, published_at"
+    if include_publication_id:
+        # Older readable caches acquire an ID when a candidate replaces them.
+        projection += ", publication_id" if "publication_id" in columns else ", NULL"
     row = conn.execute(
         f"""
-        SELECT schema_version, generation, build_state, published_at
+        SELECT {projection}
         FROM {schema.ANALYTICS_META_TABLE}
         WHERE singleton_id = 1
         """
     ).fetchone()
     if row is None:
         return None
-    return {
+    meta = {
         "schema_version": int(row[0]),
         "generation": int(row[1]),
         "build_state": str(row[2]),
         "published_at": row[3].isoformat() if row[3] is not None else None,
     }
+    if include_publication_id:
+        meta["publication_id"] = row[4]
+    return meta
+
+
+def assign_candidate_publication_id(conn) -> None:
+    """Fence a file replacement, including candidates copied from the live cache."""
+    conn.execute(
+        f"ALTER TABLE {schema.ANALYTICS_META_TABLE} ADD COLUMN IF NOT EXISTS publication_id UUID"
+    )
+    updated = conn.execute(
+        f"""
+        UPDATE {schema.ANALYTICS_META_TABLE}
+        SET publication_id = uuid()
+        WHERE singleton_id = 1 AND build_state = 'ready'
+        RETURNING singleton_id
+        """
+    ).fetchone()
+    if updated is None:
+        raise RuntimeError("Analytics rebuild candidate has no ready publication")
 
 
 def candidate_is_resumable(conn) -> bool:
@@ -59,7 +84,13 @@ def mark_cache_source(conn, source_id: int, *, refreshed_at: datetime) -> None:
         f"SELECT generation FROM {schema.CACHE_SOURCES_TABLE} WHERE source_id = ?",
         [source_id],
     ).fetchone()
-    generation = int(current[0] or 0) + 1 if current is not None else 1
+    if current is None:
+        # A purge removes the source marker but retains its generation in the
+        # database counter. Start above that counter when the source returns.
+        current = conn.execute(
+            f"SELECT generation FROM {schema.ANALYTICS_META_TABLE} WHERE singleton_id = 1"
+        ).fetchone()
+    generation = int(current[0] or 0) + 1
     conn.execute(
         f"DELETE FROM {schema.CACHE_SOURCES_TABLE} WHERE source_id = ?",
         [source_id],

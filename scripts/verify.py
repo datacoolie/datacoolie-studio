@@ -97,9 +97,23 @@ with tempfile.TemporaryDirectory(prefix='studio-wheel-startup-') as data_dir:
             raise RuntimeError('Installed application health timeout')
         with urllib.request.urlopen(f'http://127.0.0.1:{port}/', timeout=5) as response:
             assert b'/assets/' in response.read()
+            assert response.headers['Cache-Control'] == 'no-cache'
+        with urllib.request.urlopen(f'http://127.0.0.1:{port}{references[0]}', timeout=5) as response:
+            assert 'immutable' in response.headers['Cache-Control']
         print('Installed application startup, health and frontend serving passed')
     finally:
-        process.terminate()
+        if process.poll() is None:
+            if sys.platform == 'win32':
+                # The Windows venv executable launches another Python process
+                # that can keep the data directory locked after its parent exits.
+                stopped = subprocess.run(
+                    ['taskkill', '/PID', str(process.pid), '/T', '/F'],
+                    capture_output=True, timeout=20,
+                )
+                if process.poll() is None:
+                    stopped.check_returncode()
+            else:
+                process.terminate()
         process.wait(timeout=20)
 '''], check=True, cwd=environment)
 finally:

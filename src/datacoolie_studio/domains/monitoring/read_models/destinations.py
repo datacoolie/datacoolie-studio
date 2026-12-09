@@ -336,7 +336,7 @@ def _query(source_ids: list[int], filters: dict[str, str], *, snapshots: bool = 
 
 
 def destination_read_model(paths: list[Any], filters: dict[str,str], *, grain: str, timezone_name: str, analytics_context: AnalyticsContext|None=None, identity_request=None) -> dict[str,Any]:
-    with reader_context(paths,analytics_context,snapshot=True) as (conn,ids,generation):
+    with reader_context(paths, analytics_context) as (conn, ids, generation):
         if conn is None or not ids:
             return dict(generation=generation,summary={},operation_type_counts=[],maintenance_status_counts=[],table_outcome=[],table_efficiency_points=[],status_by_date=[],reclaim_by_date=[],format_comparison=[],bytes_reclaimed_by_date=[])
         identity = _prepare_identity(paths, (conn,ids,generation), identity_request)
@@ -431,7 +431,7 @@ def destination_evidence_read_model(paths: list[Any], filters: dict[str,str], *,
     history_sorts={key:key for key in ('event_time','start_time','end_time','dataflow_name','status','operation_type','duration_seconds','source_name','message','destination_rows_written')}
     order=(history_sorts if history else sorts).get(sort_by,'event_time' if history else 'attention_priority')
     direction='ASC' if sort_dir=='asc' else 'DESC'
-    with reader_context(paths,analytics_context,snapshot=True) as (conn,ids,generation):
+    with reader_context(paths, analytics_context) as (conn, ids, generation):
         if conn is None or not ids:
             return dict(generation=generation,records=[],total_records=0)
         identity = _prepare_identity(paths, (conn,ids,generation), identity_request)

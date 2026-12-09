@@ -328,7 +328,8 @@ def ensure_analytics_meta_table(conn) -> None:
           schema_version INTEGER NOT NULL,
           generation BIGINT NOT NULL,
           build_state VARCHAR NOT NULL,
-          published_at TIMESTAMPTZ
+          published_at TIMESTAMPTZ,
+          publication_id UUID DEFAULT uuid()
         )
         """
     )
@@ -357,12 +358,14 @@ def write_contract_metadata(conn) -> None:
     )
 
 
-def contract_metadata_is_current(conn) -> bool:
+def contract_metadata_is_current(conn, expected_fingerprint: str | None = None) -> bool:
     from datacoolie_studio.domains.analytics.schema_compiler import contract_fingerprint
     if "contract_fingerprint" not in table_columns(conn, ANALYTICS_META_TABLE):
         return False
     rows = conn.execute(f"SELECT contract_fingerprint FROM {ANALYTICS_META_TABLE} WHERE singleton_id = 1").fetchall()
-    return rows == [(contract_fingerprint(),)]
+    if expected_fingerprint is None:
+        expected_fingerprint = contract_fingerprint()
+    return rows == [(expected_fingerprint,)]
 
 
 def expected_column_order(
@@ -408,14 +411,18 @@ def typed_table_schema_is_current(
     table_name: str,
     column_types: dict[str, str],
 ) -> bool:
-    columns = table_columns(conn, table_name)
+    actual_types = table_column_types(conn, table_name)
+    expected_types = cache_table_column_types(column_types)
     return (
         conn.execute(
             "SELECT table_type FROM information_schema.tables WHERE table_name = ?",
             [table_name],
         ).fetchall() == [("BASE TABLE",)]
-        and set(columns) == set(cache_table_column_types(column_types))
-        and not has_incompatible_column_types(conn, table_name, cache_table_column_types(column_types))
+        and actual_types.keys() == expected_types.keys()
+        and all(
+            duckdb_type_matches(actual_types[column], expected_type)
+            for column, expected_type in expected_types.items()
+        )
     )
 
 
@@ -439,7 +446,7 @@ def has_empty_generated_job_columns(conn) -> bool:
     return False
 
 
-def typed_cache_schema_is_ready(conn) -> bool:
+def typed_cache_schema_is_ready(conn, *, expected_fingerprint: str | None = None) -> bool:
     """Return whether the cache has the structural typed tables.
 
     Upgrade and publication builders use this predicate while a candidate is
@@ -454,7 +461,7 @@ def typed_cache_schema_is_ready(conn) -> bool:
         and table_exists(conn, FILTER_VALUES_TABLE)
         and table_exists(conn, CACHE_SOURCES_TABLE)
         and table_exists(conn, ANALYTICS_META_TABLE)
-        and contract_metadata_is_current(conn)
+        and contract_metadata_is_current(conn, expected_fingerprint)
         and "generation" in table_columns(conn, CACHE_SOURCES_TABLE)
         and typed_table_schema_is_current(
             conn,

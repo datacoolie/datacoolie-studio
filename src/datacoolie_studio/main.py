@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
@@ -10,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.types import Scope
 
 from datacoolie_studio import __version__
 from datacoolie_studio.api.v1 import api_router
@@ -69,7 +71,22 @@ async def lifespan(_app: FastAPI):
             yield
         finally:
             stop_event.set()
-            await asyncio.gather(scheduler_task, upgrade_task)
+            # An executor thread can outlive its cancelled awaiter. Drain both
+            # workers cooperatively before leaving analytics process ownership.
+            workers = asyncio.gather(scheduler_task, upgrade_task, return_exceptions=True)
+            cancellation = None
+            while not workers.done():
+                try:
+                    await asyncio.shield(workers)
+                except asyncio.CancelledError as exc:
+                    cancellation = exc
+            failures = [result for result in workers.result() if isinstance(result, BaseException)]
+            for failure in failures if cancellation is not None else failures[1:]:
+                logger.error("Background worker failed during shutdown", exc_info=failure)
+            if cancellation is not None:
+                raise cancellation
+            if failures:
+                raise failures[0]
 
 
 app = FastAPI(title="DataCoolie Studio", version=__version__, lifespan=lifespan)
@@ -107,12 +124,25 @@ def health() -> dict[str, str]:
 
 app.include_router(api_router)
 
+# Vite's generated assets use an eight-character content hash. Unversioned
+# public files are served through the SPA root and revalidate.
+_VITE_ASSET_NAME = re.compile(r".+-[A-Za-z0-9_-]{8}\.[a-zA-Z0-9]+")
+
+
+class _ViteStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope: Scope):
+        response = await super().get_response(path, scope)
+        if response.status_code in {200, 304} and _VITE_ASSET_NAME.fullmatch(Path(path).name):
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return response
+
+
 static_dir = Path(__file__).parent / "static"
 if (static_dir / "index.html").exists():
     static_root = static_dir.resolve()
     assets_dir = static_dir / "assets"
     if assets_dir.exists():
-        app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+        app.mount("/assets", _ViteStaticFiles(directory=assets_dir), name="assets")
 
     def resolve_static_request(full_path: str) -> Path:
         normalized = full_path.replace("\\", "/")
@@ -138,9 +168,9 @@ if (static_dir / "index.html").exists():
         if full_path.startswith("api/"):
             raise HTTPException(status_code=404, detail="Not found")
         requested = resolve_static_request(full_path)
-        if full_path and requested.is_file():
-            return FileResponse(requested)
-        return FileResponse(static_root / "index.html")
+        if not full_path or not requested.is_file():
+            requested = static_root / "index.html"
+        return FileResponse(requested, headers={"Cache-Control": "no-cache"})
 else:
     @app.get("/")
     def root() -> dict[str, str]:

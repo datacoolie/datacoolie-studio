@@ -253,11 +253,9 @@ def _meta_with_contract(conn) -> dict[str, Any] | None:
 def cached_source_ids(path: Path) -> tuple[int, ...]:
     """Read source coverage for a SQL-only migration, including paused sources."""
 
-    if not path.exists():
-        return ()
     try:
-        conn = access.connect(path, read_only=True)
-    except duckdb.Error:
+        conn = access.connect_read_snapshot(path)
+    except (FileNotFoundError, duckdb.Error):
         return ()
     try:
         return tuple(sorted(cache_state.cache_source_ids(conn)))
@@ -291,15 +289,15 @@ def assess_cache(path: Path, source_ids: list[int]) -> CacheAssessment:
     directly in the live cache, preserving healthy source generations.
     """
 
-    if not path.exists():
+    try:
+        conn = access.connect_read_snapshot(path)
+    except FileNotFoundError:
         return CacheAssessment(
             action="initialize",
             source_version=None,
             reason_code="missing_database",
             missing_source_ids=tuple(source_ids),
         )
-    try:
-        conn = access.connect(path, read_only=True)
     except duckdb.Error:
         return CacheAssessment(
             action="cache_rebuild",

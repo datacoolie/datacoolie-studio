@@ -21,6 +21,7 @@ from datacoolie_studio.domains.analytics.migrations import validate_registry
 from datacoolie_studio.domains.analytics_upgrade.assessment import (
     assess_cache,
     cache_is_current,
+    cached_source_ids,
     eligible_sources,
     external_sync_in_progress,
     park_unbuildable_source,
@@ -73,24 +74,11 @@ logger = logging.getLogger(__name__)
 def _migration_source_ids(live_path: Path, _fallback: list[int]) -> list[int]:
     """Use cached coverage for SQL-only migration, including paused sources."""
 
-    cached = list(assessment_cached_source_ids(live_path))
+    cached = list(cached_source_ids(live_path))
     # A valid migration cache has an explicit coverage table. An empty table is
     # meaningful, so do not replace it with current registrations and request
     # replay for rows that were never cached.
     return cached
-
-
-def assessment_cached_source_ids(live_path: Path) -> tuple[int, ...]:
-    """Read cache coverage without consulting source registrations/storage."""
-
-    try:
-        conn = access.connect(live_path, read_only=True)
-    except Exception:  # noqa: BLE001 - assessment falls back to registration scope
-        return ()
-    try:
-        return tuple(sorted(cache_state.cache_source_ids(conn)))
-    finally:
-        conn.close()
 
 
 def _record_unsupported_migration(

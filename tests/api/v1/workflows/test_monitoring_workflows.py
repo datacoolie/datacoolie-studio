@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
+from threading import Event
 
 from datacoolie_studio.domains.analytics import access as analytics_access
 from datacoolie_studio.domains.analytics import maintenance as analytics_maintenance
@@ -10,6 +13,240 @@ from tests.api.v1.api_support import (
     SAMPLE_LOGS,
     _source_status,
 )
+
+
+def test_latest_status_old_etag_returns_new_publication_after_candidate_swap(
+    studio_paths, studio_project_factory, tmp_path
+):
+    import duckdb
+    from fastapi.testclient import TestClient
+
+    from datacoolie_studio.db.models import EnvironmentSource
+    from datacoolie_studio.db.session import create_session
+    from datacoolie_studio.domains.analytics import cache_state, publication, schema
+    from datacoolie_studio.main import app
+    from tests.support.monitoring_fixture import build_analytics_fixture
+
+    environment_id = studio_project_factory().environment_id
+    with create_session() as session:
+        source = EnvironmentSource(environment_id=environment_id, source_kind="logs", uri=str(tmp_path))
+        session.add(source)
+        session.flush()
+        source_id = source.id
+        session.commit()
+
+    live = studio_paths.analytics_path
+    candidate = analytics_access.candidate_path(live)
+    revisions = []
+    for path, rows in ((live, 5), (candidate, 10)):
+        build_analytics_fixture(path, source_ids=[source_id], dataflow_rows=rows)
+        with duckdb.connect(str(path)) as conn:
+            # Exercise databases built by a version that had no publication ID.
+            conn.execute(f"ALTER TABLE {schema.ANALYTICS_META_TABLE} DROP COLUMN IF EXISTS publication_id")
+            revisions.append((cache_state.analytics_meta(conn), cache_state.cache_source_generations(conn)))
+    assert revisions[0] == revisions[1]
+    publication.validate_analytics_candidate(candidate, [source_id])
+
+    endpoint = f"/api/v1/environments/{environment_id}/monitoring/latest-status"
+    with closing(TestClient(app)) as client:
+        before = client.get(endpoint)
+        assert before.status_code == 200, before.text
+        previous_etag = before.headers["etag"]
+        assert len(before.json()["latest_by_id"]) == 5
+
+        analytics_access.swap_candidate(candidate, live)
+
+        after = client.get(endpoint, headers={"If-None-Match": previous_etag})
+        assert after.status_code == 200, after.text
+        assert len(after.json()["latest_by_id"]) == 10
+        assert set(before.json()["latest_by_id"]) < set(after.json()["latest_by_id"])
+        current_etag = after.headers["etag"]
+        assert current_etag != previous_etag
+        assert client.get(endpoint, headers={"If-None-Match": current_etag}).status_code == 304
+
+
+def test_latest_status_old_etag_returns_new_runs_after_log_source_uri_change(
+    studio_project_factory, tmp_path
+):
+    from fastapi.testclient import TestClient
+
+    from datacoolie_studio.main import app
+    from tests.support.v6_fixture import deepcopy_v6_rows
+
+    log_roots = {}
+    for run_id in ("before", "after"):
+        root = tmp_path / run_id
+        log_roots[run_id] = root
+        partition = root / "execution_logs" / "dataflow_run_log" / "2026-11-01"
+        partition.mkdir(parents=True)
+        row = deepcopy_v6_rows("dataflow_snapshot.json")[0]
+        row.update(dataflow_id="fixture-flow", dataflow_run_id=run_id)
+        (partition / "dataflow_runs.json").write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+    environment_id = studio_project_factory().environment_id
+    sources_url = f"/api/v1/environments/{environment_id}/log-sources"
+    status_url = f"/api/v1/environments/{environment_id}/monitoring/latest-status"
+    with closing(TestClient(app)) as client:
+        created = client.post(sources_url, json={"uri": str(log_roots["before"]), "label": "logs"})
+        assert created.status_code == 200, created.text
+        source_id = created.json()["id"]
+        source_url = f"{sources_url}/{source_id}"
+
+        def refresh():
+            response = client.post(f"{source_url}/refresh", json={"mode": "incremental"})
+            assert response.status_code == 200, response.text
+            assert response.json()["sync_execution"]["state"] == "succeeded", response.text
+
+        refresh()
+        before = client.get(status_url)
+        assert before.status_code == 200, before.text
+        assert before.json()["latest_by_id"]["fixture-flow"]["dataflow_run_id"] == "before"
+
+        updated = client.patch(source_url, json={"uri": str(log_roots["after"])})
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["id"] == source_id
+        refresh()
+
+        after = client.get(status_url, headers={"If-None-Match": before.headers["etag"]})
+        assert after.status_code == 200, after.text
+        assert after.json()["latest_by_id"]["fixture-flow"]["dataflow_run_id"] == "after"
+        assert after.headers["etag"] != before.headers["etag"]
+        assert client.get(status_url, headers={"If-None-Match": after.headers["etag"]}).status_code == 304
+
+
+def test_monitoring_page_etag_and_body_share_admission_during_manifest_commit(
+    studio_project_factory, tmp_path, monkeypatch
+):
+    from fastapi.testclient import TestClient
+
+    from datacoolie_studio.api.v1.routes import monitoring
+    from datacoolie_studio.db.models import EnvironmentSource, LogFileManifest
+    from datacoolie_studio.db.session import create_session
+    from datacoolie_studio.domains.monitoring.page_contracts import RESPONSE_VERSION
+    from datacoolie_studio.domains.read_models.cache import fingerprint
+    from datacoolie_studio.main import app
+
+    environment_id = studio_project_factory().environment_id
+    with create_session() as session:
+        source = EnvironmentSource(environment_id=environment_id, source_kind="logs", uri=str(tmp_path))
+        session.add(source)
+        session.flush()
+        manifest = LogFileManifest(
+            source_id=source.id,
+            file_uri=str(tmp_path / "runs.jsonl"),
+            file_kind="dataflow_json",
+            revision_json="{}",
+            status="ok",
+            admission_summary_json=json.dumps({"admitted": 1, "excluded": 0}),
+        )
+        session.add(manifest)
+        session.flush()
+        manifest_id = manifest.id
+        session.commit()
+
+    cache_key = monitoring.monitoring_page_cache_key
+    captured_keys = []
+
+    def commit_after_key_capture(*args, **kwargs):
+        key = cache_key(*args, **kwargs)
+        captured_keys.append(key)
+        if len(captured_keys) == 1:
+            with create_session() as session:
+                manifest = session.get(LogFileManifest, manifest_id)
+                manifest.admission_summary_json = json.dumps({"admitted": 1, "excluded": 2})
+                session.commit()
+        return key
+
+    monkeypatch.setattr(monitoring, "monitoring_page_cache_key", commit_after_key_capture)
+    endpoint = f"/api/v1/environments/{environment_id}/monitoring/pages/overview?range=all"
+    with closing(TestClient(app)) as client:
+        before = client.get(endpoint)
+        assert before.status_code == 200, before.text
+        assert before.headers["etag"] == monitoring.monitoring_page_etag(captured_keys[0])
+        assert before.json()["log_admission"]["excluded"] == "0"
+        assert all(error["code"] != "unsupported_log_schema" for error in before.json().get("errors", []))
+
+        after = client.get(endpoint, headers={"If-None-Match": before.headers["etag"]})
+        assert after.status_code == 200, after.text
+        assert after.headers["etag"] != before.headers["etag"]
+        assert after.json()["log_admission"]["excluded"] == "2"
+        assert any(error["code"] == "unsupported_log_schema" for error in after.json()["errors"])
+        legacy_etag = f'"{fingerprint([*captured_keys[-1].identity, RESPONSE_VERSION])}"'
+        assert client.get(endpoint, headers={"If-None-Match": legacy_etag}).status_code == 200
+        assert client.get(endpoint, headers={"If-None-Match": after.headers["etag"]}).status_code == 304
+
+
+def test_latest_status_etag_and_response_share_snapshot_during_publication(
+    studio_paths, studio_project_factory, tmp_path, monkeypatch
+):
+    from fastapi.testclient import TestClient
+
+    from datacoolie_studio.api.v1.routes import monitoring
+    from datacoolie_studio.db.models import EnvironmentSource
+    from datacoolie_studio.db.session import create_session
+    from datacoolie_studio.domains.analytics import contracts, store
+    from datacoolie_studio.main import app
+    from tests.support.v6_fixture import deepcopy_v6_rows
+
+    environment_id = studio_project_factory().environment_id
+    with create_session() as session:
+        source = EnvironmentSource(environment_id=environment_id, source_kind="logs", uri=str(tmp_path))
+        session.add(source)
+        session.flush()
+        source_id = source.id
+        session.commit()
+
+    source_file = tmp_path / "latest.ndjson"
+    def publish(run_id):
+        row = deepcopy_v6_rows("dataflow_snapshot.json")[0]
+        row.update(dataflow_id="fixture-flow", dataflow_run_id=run_id)
+        source_file.write_text(json.dumps(row) + "\n", encoding="utf-8")
+        revision = source_file.stat()
+        descriptor = contracts.LogFileDescriptor(
+            str(source_file), "dataflow_json",
+            json.dumps({"size": revision.st_size, "mtime_ns": revision.st_mtime_ns}),
+            str(source_file),
+        )
+        batch = contracts.LogPublishBatch(dataflow_files=(descriptor,))
+        result = store.publish_rows_batched(
+            source_id, [batch], [], [str(source_file)], database_path=studio_paths.analytics_path,
+        )
+        assert result["published"], result["errors"]
+
+    publish("before")
+    previous_token = analytics_access.materialization_token([source_id])
+    captured = Event()
+    published = Event()
+    latest_status = monitoring.latest_status
+
+    def wait_for_new_generation(*args, **kwargs):
+        captured.set()
+        assert published.wait(15)
+        return latest_status(*args, **kwargs)
+
+    monkeypatch.setattr(monitoring, "latest_status", wait_for_new_generation)
+    endpoint = f"/api/v1/environments/{environment_id}/monitoring/latest-status"
+    client = TestClient(app)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            response = worker.submit(client.get, endpoint)
+            try:
+                assert captured.wait(15), response.result(timeout=1).text
+                publish("after")
+            finally:
+                published.set()
+            before = response.result(timeout=15)
+        assert before.status_code == 200, before.text
+        assert before.headers["etag"] == monitoring.latest_status_etag(previous_token)
+        assert before.json()["latest_by_id"]["fixture-flow"]["dataflow_run_id"] == "before"
+
+        after = client.get(endpoint, headers={"If-None-Match": before.headers["etag"]})
+        assert after.status_code == 200, after.text
+        assert after.headers["etag"] != before.headers["etag"]
+        assert after.json()["latest_by_id"]["fixture-flow"]["dataflow_run_id"] == "after"
+        assert client.get(endpoint, headers={"If-None-Match": after.headers["etag"]}).status_code == 304
+    finally:
+        client.close()
 
 
 def test_monitoring_filter_counts_follow_range_and_reuse_cached_counts(tmp_path, monkeypatch):

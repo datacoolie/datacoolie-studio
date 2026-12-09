@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from sqlalchemy.orm import Session
 
 from datacoolie_studio.db.models import EnvironmentSource
+from datacoolie_studio.domains.monitoring.context import reader
 from datacoolie_studio.domains.sources.repository import monitoring_admission
 from datacoolie_studio.domains.monitoring.page_contracts import (
     DATAFLOW_REGISTRY_PRODUCER_VERSION,
@@ -26,8 +27,6 @@ from datacoolie_studio.domains.monitoring.page_contracts import (
 )
 from datacoolie_studio.domains.monitoring.page_dispatch import build_monitoring_page
 from datacoolie_studio.domains.monitoring.evidence_hydration import (
-    CACHE_GENERATION_FIELD,
-    CACHE_INPUT_FINGERPRINT_FIELD,
     EvidenceGenerationMismatch,
     MAX_HYDRATION_ROWS,
     cache_payload,
@@ -52,20 +51,27 @@ def monitoring_page(
     cache_key: ResultCacheKey | None = None,
     analytics_context: tuple[Any, list[int], str] | None = None,
     identity_request=None,
+    *,
+    admission: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    if cache_key is not None and admission is None:
+        raise ValueError("A precomputed Monitoring page cache key requires its captured admission")
     resolved_environment_id = environment_id or (getattr(paths[0], "environment_id", None) if paths else None)
     needs_identity = page == 'maintenance' or (filters or {}).get('investigateKind') == 'physical_destination'
-    if needs_identity and identity_request is None and session is not None and resolved_environment_id is not None:
-        from datacoolie_studio.domains.monitoring.identity_context import DestinationIdentityRequest
-        if analytics_context is None:
-            from datacoolie_studio.domains.monitoring.context import reader
-            with reader(paths, snapshot=True) as context:
-                request = DestinationIdentityRequest.capture(session, resolved_environment_id, context)
-                return monitoring_page(paths, page, filters, session, timezone_info,
-                    timezone_label, timezone_source, resolved_environment_id,
-                    None, context, request)
-        identity_request = DestinationIdentityRequest.capture(session, resolved_environment_id, analytics_context)
+    if session is not None and resolved_environment_id is not None and analytics_context is None:
+        with reader(paths) as context:
+            return monitoring_page(
+                paths, page, filters, session, timezone_info, timezone_label,
+                timezone_source, resolved_environment_id, None, context, identity_request,
+                admission=admission,
+            )
     if session is not None and resolved_environment_id is not None:
+        assert analytics_context is not None
+        if admission is None:
+            admission = monitoring_admission(session, paths)
+        if needs_identity and identity_request is None:
+            from datacoolie_studio.domains.monitoring.identity_context import DestinationIdentityRequest
+            identity_request = DestinationIdentityRequest.capture(session, resolved_environment_id, analytics_context)
         key = cache_key or monitoring_page_cache_key(
             session,
             environment_id=resolved_environment_id,
@@ -73,7 +79,9 @@ def monitoring_page(
             page=page,
             filters=filters or {},
             timezone_label=timezone_label or "UTC",
+            input_fingerprint=analytics_context[2],
             identity_version=identity_request.version if identity_request is not None else None,
+            admission=admission,
         )
         provider = result_cache_provider()
         def produce() -> dict[str, Any]:
@@ -94,7 +102,7 @@ def monitoring_page(
                 built = {**built, "summary": {**built.get("summary", {}), "identity_version": identity_request.version}}
             return cache_payload(
                 built,
-                generation=(analytics_context[2] if analytics_context is not None else key.input_fingerprint),
+                generation=analytics_context[2],
                 input_fingerprint=key.input_fingerprint,
             )
 
@@ -105,47 +113,31 @@ def monitoring_page(
             produce,
         )
         payload = result.payload
-        if analytics_context is not None:
-            try:
-                payload = hydrate_payload(
-                    payload,
-                    analytics_context,
-                    expected_generation=analytics_context[2],
-                    expected_input_fingerprint=key.input_fingerprint,
-                    max_rows=MAX_HYDRATION_ROWS,
-                )
-            except EvidenceGenerationMismatch:
-                # A cache entry can outlive the DuckDB reader generation even
-                # when its identity has not changed yet.  Recompute under the
-                # result-cache lock, then hydrate the replacement in the same
-                # reader fence.
-                with provider.coordinator.acquire(key.lock_identity):
-                    current = provider.store.get(key)
-                    if current is not None:
-                        try:
-                            payload = hydrate_payload(
-                                current.payload,
-                                analytics_context,
-                                expected_generation=analytics_context[2],
-                                expected_input_fingerprint=key.input_fingerprint,
-                                max_rows=MAX_HYDRATION_ROWS,
-                            )
-                        except EvidenceGenerationMismatch:
-                            generation = provider.store.generation(key)
-                            safe_payload = produce()
-                            stored = provider.store.put(
-                                key,
-                                safe_payload,
-                                expected_generation=generation,
-                            )
-                            payload = hydrate_payload(
-                                stored.payload,
-                                analytics_context,
-                                expected_generation=analytics_context[2],
-                                expected_input_fingerprint=key.input_fingerprint,
-                                max_rows=MAX_HYDRATION_ROWS,
-                            )
-                    else:
+        try:
+            payload = hydrate_payload(
+                payload,
+                analytics_context,
+                expected_generation=analytics_context[2],
+                expected_input_fingerprint=key.input_fingerprint,
+                max_rows=MAX_HYDRATION_ROWS,
+            )
+        except EvidenceGenerationMismatch:
+            # A cache entry can outlive the DuckDB reader generation even
+            # when its identity has not changed yet.  Recompute under the
+            # result-cache lock, then hydrate the replacement in the same
+            # reader fence.
+            with provider.coordinator.acquire(key.lock_identity):
+                current = provider.store.get(key)
+                if current is not None:
+                    try:
+                        payload = hydrate_payload(
+                            current.payload,
+                            analytics_context,
+                            expected_generation=analytics_context[2],
+                            expected_input_fingerprint=key.input_fingerprint,
+                            max_rows=MAX_HYDRATION_ROWS,
+                        )
+                    except EvidenceGenerationMismatch:
                         generation = provider.store.generation(key)
                         safe_payload = produce()
                         stored = provider.store.put(
@@ -160,22 +152,24 @@ def monitoring_page(
                             expected_input_fingerprint=key.input_fingerprint,
                             max_rows=MAX_HYDRATION_ROWS,
                         )
-        else:
-            # Keep the legacy service call usable without a route-owned reader
-            # while ensuring a cache hit cannot expose an old raw copy.
-            safe = cache_payload(
-                payload,
-                generation=key.input_fingerprint,
-                input_fingerprint=key.input_fingerprint,
-            )
-            payload = {
-                key_name: value
-                for key_name, value in safe.items()
-                if key_name not in {CACHE_GENERATION_FIELD, CACHE_INPUT_FINGERPRINT_FIELD}
-            }
+                else:
+                    generation = provider.store.generation(key)
+                    safe_payload = produce()
+                    stored = provider.store.put(
+                        key,
+                        safe_payload,
+                        expected_generation=generation,
+                    )
+                    payload = hydrate_payload(
+                        stored.payload,
+                        analytics_context,
+                        expected_generation=analytics_context[2],
+                        expected_input_fingerprint=key.input_fingerprint,
+                        max_rows=MAX_HYDRATION_ROWS,
+                    )
         if identity_request is not None:
             identity_request.assert_current()
-        return _with_admission(payload, monitoring_admission(session, paths))
+        return _with_admission(payload, admission)
     return build_monitoring_page(
         paths,
         page,
@@ -199,6 +193,7 @@ def monitoring_page_cache_key(
     now: datetime | None = None,
     input_fingerprint: str | None = None,
     identity_version: str | None = None,
+    admission: dict[str, Any] | None = None,
 ) -> ResultCacheKey:
     if page not in MONITORING_PAGES:
         raise ValueError(f"Unknown Monitoring page: {page}")
@@ -209,7 +204,8 @@ def monitoring_page_cache_key(
         parameters_fingerprint=fingerprint(parameters),
         input_fingerprint=fingerprint([
             input_fingerprint or monitoring_input_fingerprint(session, paths),
-            monitoring_admission(session, paths), identity_version,
+            admission if admission is not None else monitoring_admission(session, paths),
+            identity_version,
         ]),
         producer_version={
             "jobs": JOBS_PAGE_PRODUCER_VERSION,
@@ -260,7 +256,7 @@ def monitoring_evidence_cache_key(
         "sort_dir": sort_dir,
     }
     admission = monitoring_admission(session, paths)
-    source_fingerprint = monitoring_input_fingerprint(session, paths)
+    source_fingerprint = analytics_generation if analytics_generation is not None else monitoring_input_fingerprint(session, paths)
     return ResultCacheKey(
         environment_id=environment_id,
         namespace=f"{monitoring_page_key(page)}.evidence.{view}",
@@ -310,7 +306,7 @@ def monitoring_diagnostics_evidence_cache_key(
         namespace=f"{monitoring_page_key('diagnostics')}.evidence.{view}",
         parameters_fingerprint=fingerprint(parameters),
         input_fingerprint=fingerprint([
-            monitoring_input_fingerprint(session, paths),
+            analytics_generation,
             analytics_generation,
             monitoring_admission(session, paths),
         ]),
@@ -390,7 +386,8 @@ def _with_admission(payload: dict[str, Any], admission: dict) -> dict[str, Any]:
 
 
 def monitoring_page_etag(key: ResultCacheKey) -> str:
-    return f'"{fingerprint([*key.identity, RESPONSE_VERSION])}"'
+    # Retire validators issued when the response could read admission twice.
+    return f'"{fingerprint([*key.identity, RESPONSE_VERSION, "admission-snapshot"])}"'
 
 
 def canonical_parameters(

@@ -38,7 +38,7 @@
     "playwright": "^1.56.1",
     "typescript": "^5.6.3",
     "vite": "^8.1.6",
-    "vitest": "^4.1.8"
+    "vitest": "^4.1.12"
   },
   "overrides": {
     "js-yaml": "4.3.2",

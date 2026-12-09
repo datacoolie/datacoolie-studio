@@ -71,6 +71,7 @@ def test_ci_runs_backend_once_on_python_311_and_keeps_full_release_scope(script_
     ci = workflow("ci.yml")
     assert set(ci["jobs"]) == {"release"}
     job = ci["jobs"]["release"]
+    assert job["runs-on"] == "ubuntu-24.04"
     assert "strategy" not in job
     steps = job["steps"]
     python = next(step for step in steps if step.get("uses", "").startswith("actions/setup-python@"))
@@ -89,8 +90,9 @@ def test_ci_runs_backend_once_on_python_311_and_keeps_full_release_scope(script_
         "Smoke-test the built wheel",
     }
     lifecycle = next(step for step in steps if "npm run test:lifecycle" in step.get("run", ""))
+    browser = next(step for step in steps if "playwright install" in step.get("run", ""))
     upload = next(step for step in steps if step.get("uses", "").startswith("actions/upload-artifact@"))
-    assert steps.index(verification) < steps.index(lifecycle) < steps.index(upload)
+    assert steps.index(verification) < steps.index(browser) < steps.index(lifecycle) < steps.index(upload)
     assert not any(step.get("continue-on-error") == "true" for step in steps)
 
 

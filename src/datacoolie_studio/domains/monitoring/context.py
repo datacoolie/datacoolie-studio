@@ -36,12 +36,8 @@ def materialization_token(paths: list[EnvironmentSource]) -> str:
 
 def reader(
     paths: list[EnvironmentSource],
-    *,
-    snapshot: bool = False,
 ) -> ContextManager[tuple[Any, list[int], str]]:
-    if snapshot:
-        return access.reader(
-            source_ids(paths), snapshot=True,
-            prepare_connection=register_freshness_functions,
-        )
-    return access.reader(source_ids(paths))
+    return access.reader(
+        source_ids(paths),
+        prepare_connection=register_freshness_functions,
+    )

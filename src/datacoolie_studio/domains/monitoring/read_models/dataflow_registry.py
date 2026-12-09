@@ -911,7 +911,7 @@ def dataflow_registry_read_model(
         order_column = f"COALESCE({sort_by}, CASE WHEN {sort_by}_measured > 0 THEN {sort_by}_observed END)"
     direction = "ASC" if sort_dir == "asc" else "DESC"
 
-    with reader_context(paths, analytics_context, snapshot=True) as (conn, source_ids, generation):
+    with reader_context(paths, analytics_context) as (conn, source_ids, generation):
         source_ids = _effective_source_ids(source_ids, filters)
         if conn is None or not source_ids:
             return {"generation": generation, "records": [], "total_records": 0}

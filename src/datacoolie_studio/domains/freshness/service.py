@@ -3,12 +3,13 @@ from __future__ import annotations
 import json
 import hashlib
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
 
-from sqlalchemy import literal, select, union_all
+from sqlalchemy import Row, literal, select, union_all
 from sqlalchemy.orm import Session
 
 from datacoolie_studio.core.time import epoch_value_to_nanoseconds
@@ -41,7 +42,7 @@ class EnvironmentContextState:
     observations: dict[int, SourceObservation]
     metadata_materializations: dict[int, MetadataMaterialization]
     code_materializations: dict[int, CodeArtifactMaterialization]
-    manifest_rows: dict[int, list[LogFileManifest]]
+    manifest_rows: dict[int, list[Row]]
     mappings: list[ProjectReferenceMapping]
 
 
@@ -87,7 +88,7 @@ def source_freshness_statuses(
                 CodeArtifactMaterialization.materialized_at,
             ).where(CodeArtifactMaterialization.source_id.in_(code_ids))
         )
-    manifest_rows: dict[int, list[Any]] = defaultdict(list)
+    manifest_rows: dict[int, list[SimpleNamespace]] = defaultdict(list)
     log_ids = [source.id for source in sources if source.source_kind == "logs"]
     if log_ids:
         cache_queries.append(
@@ -199,11 +200,19 @@ def _load_environment_context_state(session: Session, environment_id: int) -> En
     code_materializations = _structural_materializations(
         session, CodeArtifactMaterialization, [source.id for source in sources if source.source_kind == "code"],
     )
-    manifest_rows: dict[int, list[LogFileManifest]] = defaultdict(list)
-    if source_ids:
-        for row in session.scalars(
-            select(LogFileManifest)
-            .where(LogFileManifest.source_id.in_(source_ids))
+    manifest_rows: dict[int, list[Row]] = defaultdict(list)
+    log_ids = [source.id for source in sources if source.source_kind == "logs"]
+    if log_ids:
+        for row in session.execute(
+            select(
+                LogFileManifest.source_id,
+                LogFileManifest.id,
+                LogFileManifest.revision_json,
+                LogFileManifest.row_count,
+                LogFileManifest.status,
+                LogFileManifest.last_seen_at,
+            )
+            .where(LogFileManifest.source_id.in_(log_ids))
             .order_by(LogFileManifest.source_id, LogFileManifest.id)
         ):
             manifest_rows[row.source_id].append(row)
@@ -342,7 +351,7 @@ def _source_freshness(
     observation: SourceObservation | None,
     metadata_materialization: MetadataMaterialization | None,
     code_materialization: CodeArtifactMaterialization | None,
-    manifest_rows: list[LogFileManifest],
+    manifest_rows: Sequence[Row | SimpleNamespace],
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     stored_revision = (
         _json_or_none(observation.observed_revision_json)
@@ -410,7 +419,7 @@ def _materialized_revision(
     *,
     metadata_materialization: MetadataMaterialization | None,
     code_materialization: CodeArtifactMaterialization | None,
-    manifest_rows: list[LogFileManifest],
+    manifest_rows: Sequence[Row | SimpleNamespace],
 ) -> dict[str, Any] | None:
     if source.source_kind == "metadata":
         return _json_or_none(metadata_materialization.source_revision_json) if metadata_materialization else None
@@ -528,7 +537,7 @@ def _cache_synced_at(
     *,
     metadata_materialization: Any | None,
     code_materialization: Any | None,
-    manifest_rows: list[Any],
+    manifest_rows: Sequence[Row | SimpleNamespace],
 ) -> datetime | None:
     if source.last_successful_sync_at:
         return _as_utc(source.last_successful_sync_at)

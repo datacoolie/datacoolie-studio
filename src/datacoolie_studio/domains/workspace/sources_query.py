@@ -17,25 +17,28 @@ SOURCE_KINDS = ("metadata", "sql", "logs", "code")
 
 
 def sources_workspace_log_summary(session: Session, environment_id: int) -> dict[str, Any]:
-    """Return the current log-source state without retained sync payloads.
+    """Return the configured log sources and their state for Diagnostics."""
+    return _sources_workspace(session, environment_id, logs_only=True)
 
-    The default Sources workspace remains the owner of the full source
-    configuration response.  Diagnostics only needs the configured log sources
-    and their current validation, observation, sync and freshness state, so
-    this opt-in projection deliberately excludes other source kinds and the
-    potentially large sync execution result documents.
-    """
 
+def sources_workspace(session: Session, environment_id: int) -> dict[str, Any]:
+    return _sources_workspace(session, environment_id, logs_only=False)
+
+
+def _sources_workspace(
+    session: Session,
+    environment_id: int,
+    *,
+    logs_only: bool,
+) -> dict[str, Any]:
     if session.get(Environment, environment_id) is None:
         raise LookupError(f"Environment not found: {environment_id}")
-    sources = list_sources(session, environment_id, "logs")
+    sources = list_sources(session, environment_id, "logs" if logs_only else None)
     freshness_by_source, observations = source_freshness_statuses(session, sources)
-    statuses = sync.source_sync_statuses_compact(
-        session,
-        sources,
-        observations=observations,
+    load_statuses = (
+        sync.source_sync_statuses_compact if logs_only else sync.source_sync_statuses
     )
-    compact_statuses: list[dict[str, Any]] = []
+    statuses = load_statuses(session, sources, observations=observations)
     for status in statuses:
         item = freshness_by_source.get(status["source_id"])
         if item is not None:
@@ -46,20 +49,23 @@ def sources_workspace_log_summary(session: Session, environment_id: int) -> dict
                 "cache_synced_at": item.get("cache_synced_at"),
                 "summary": item.get("message"),
             }
-        compact_statuses.append(_without_sync_result(status))
+        if logs_only:
+            # Omit the result property from the compact transport and its fingerprint.
+            status["sync_execution"] = {
+                key: value
+                for key, value in (status.get("sync_execution") or {}).items()
+                if key != "result"
+            }
 
-    cloud_source_ids = {
-        source.id for source in sources if source.storage_provider != "local"
-    }
-    due_times = [
-        (status.get("observation") or {}).get("next_check_at")
-        for status in compact_statuses
-        if status["source_id"] in cloud_source_ids
-        and (status.get("observation") or {}).get("next_check_at") is not None
-    ]
-    version_payload = {
-        "view": "logs-summary",
-        "sources": [
+    source_versions = []
+    cloud_source_ids = set()
+    by_kind: dict[str, list[dict]] = {kind: [] for kind in SOURCE_KINDS}
+    for source in sources:
+        if source.source_kind in by_kind:
+            by_kind[source.source_kind].append(source_to_dict(source))
+        if source.storage_provider != "local":
+            cloud_source_ids.add(source.id)
+        source_versions.append(
             {
                 "id": source.id,
                 "kind": source.source_kind,
@@ -70,95 +76,19 @@ def sources_workspace_log_summary(session: Session, environment_id: int) -> dict
                 "storage_auth_mode": source.storage_auth_mode,
                 "updated_at": source.updated_at,
             }
-            for source in sources
-        ],
-        "statuses": compact_statuses,
-    }
-    dependency_version = hashlib.sha256(
-        json.dumps(
-            version_payload,
-            sort_keys=True,
-            separators=(",", ":"),
-            default=str,
-        ).encode("utf-8")
-    ).hexdigest()
-    return {
-        # Keep the transport contract identical to the full workspace.  The
-        # view flag changes the selected projection, not the response shape.
-        "schema_version": "sources-workspace.v1",
-        "environment_id": environment_id,
-        "metadata_sources": [],
-        "sql_sources": [],
-        "log_sources": [source_to_dict(item) for item in sources],
-        "code_artifacts": [],
-        "statuses": compact_statuses,
-        "earliest_cloud_due_at": min(due_times) if due_times else None,
-        "dependency_version": dependency_version,
-    }
-
-
-def _without_sync_result(status: dict[str, Any]) -> dict[str, Any]:
-    execution = status.get("sync_execution") or {}
-    return {
-        **status,
-        "sync_execution": {
-            key: value
-            for key, value in execution.items()
-            if key != "result"
-        },
-    }
-
-
-def sources_workspace(session: Session, environment_id: int) -> dict[str, Any]:
-    if session.get(Environment, environment_id) is None:
-        raise LookupError(f"Environment not found: {environment_id}")
-    sources = list_sources(session, environment_id)
-    by_kind = {
-        kind: [source for source in sources if source.source_kind == kind]
-        for kind in SOURCE_KINDS
-    }
-    freshness_by_source, observations = source_freshness_statuses(session, sources)
-    statuses = sync.source_sync_statuses(
-        session,
-        sources,
-        observations=observations,
+        )
+    earliest_cloud_due_at = min(
+        (
+            due_at
+            for status in statuses
+            if status["source_id"] in cloud_source_ids
+            and (due_at := (status.get("observation") or {}).get("next_check_at")) is not None
+        ),
+        default=None,
     )
-    for status in statuses:
-        item = freshness_by_source.get(status["source_id"])
-        if item is None:
-            continue
-        status["freshness"] = {
-            "state": "not_synced" if item["status"] == "not_cached" else item["status"],
-            "source_modified_at": item.get("source_modified_at"),
-            "cache_source_modified_at": item.get("cache_source_modified_at"),
-            "cache_synced_at": item.get("cache_synced_at"),
-            "summary": item.get("message"),
-        }
-    cloud_source_ids = {
-        source.id for source in sources if source.storage_provider != "local"
-    }
-    due_times = [
-        (status.get("observation") or {}).get("next_check_at")
-        for status in statuses
-        if status["source_id"] in cloud_source_ids
-        and (status.get("observation") or {}).get("next_check_at") is not None
-    ]
-    version_payload = {
-        "sources": [
-            {
-                "id": source.id,
-                "kind": source.source_kind,
-                "uri": source.uri,
-                "enabled": source.enabled,
-                "config": source.source_config_json,
-                "storage_provider": source.storage_provider,
-                "storage_auth_mode": source.storage_auth_mode,
-                "updated_at": source.updated_at,
-            }
-            for source in sources
-        ],
-        "statuses": statuses,
-    }
+    version_payload = {"sources": source_versions, "statuses": statuses}
+    if logs_only:
+        version_payload["view"] = "logs-summary"
     dependency_version = hashlib.sha256(
         json.dumps(
             version_payload,
@@ -170,12 +100,12 @@ def sources_workspace(session: Session, environment_id: int) -> dict[str, Any]:
     return {
         "schema_version": "sources-workspace.v1",
         "environment_id": environment_id,
-        "metadata_sources": [source_to_dict(item) for item in by_kind["metadata"]],
-        "sql_sources": [source_to_dict(item) for item in by_kind["sql"]],
-        "log_sources": [source_to_dict(item) for item in by_kind["logs"]],
-        "code_artifacts": [source_to_dict(item) for item in by_kind["code"]],
+        "metadata_sources": by_kind["metadata"],
+        "sql_sources": by_kind["sql"],
+        "log_sources": by_kind["logs"],
+        "code_artifacts": by_kind["code"],
         "statuses": statuses,
-        "earliest_cloud_due_at": min(due_times) if due_times else None,
+        "earliest_cloud_due_at": earliest_cloud_due_at,
         "dependency_version": dependency_version,
     }
 

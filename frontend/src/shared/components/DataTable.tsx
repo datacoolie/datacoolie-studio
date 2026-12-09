@@ -43,6 +43,7 @@ export type DataTableRowKey = string | number;
 export type DataTableVirtualization = boolean | DataTableVirtualizationOptions;
 
 const useIsomorphicLayoutEffect = typeof window === "undefined" ? useEffect : useLayoutEffect;
+const tableTextCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
 export function DataTable<T extends Record<string, unknown>>({
   rows,
@@ -1009,7 +1010,7 @@ function compareTableValues(left: string | number, right: string | number) {
   if (isNumericMetricValue(left) && isNumericMetricValue(right)) {
     return compareMetricValues(left as MetricValue, right as MetricValue);
   }
-  return String(left).localeCompare(String(right), undefined, { numeric: true, sensitivity: "base" });
+  return tableTextCollator.compare(String(left), String(right));
 }
 
 const NUMERIC_METRIC_TEXT = /^-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/u;

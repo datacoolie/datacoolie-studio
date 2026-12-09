@@ -1,4 +1,6 @@
+import asyncio
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 from types import SimpleNamespace
 
@@ -10,6 +12,7 @@ from datacoolie_studio.db.models import (
     Base,
     Environment,
     EnvironmentSource,
+    LogFileManifest,
     Project,
     SourceObservation,
     SyncJob,
@@ -23,6 +26,7 @@ from datacoolie_studio.domains.sync.scheduler import (
     observe_environment_local_sources,
     run_due_schedules_once,
 )
+from datacoolie_studio.domains.sync import scheduler
 from datacoolie_studio.domains.source_observation.contracts import ObservationResult
 from datacoolie_studio.domains.source_observation.repository import (
     claim_due_observation_ids,
@@ -57,6 +61,46 @@ def test_log_schedule_uses_one_minute_for_legacy_null_interval():
         last_scheduled_sync_at=now - timedelta(minutes=2),
     )
     assert _is_due(log_source, now) is True
+
+
+@pytest.mark.parametrize("failing_step", ["requeue", "settings"])
+def test_scheduler_retries_transient_startup_steps(monkeypatch, failing_step):
+    async def run_scheduler():
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        calls = []
+
+        def attempt(step):
+            if step == failing_step and step not in calls:
+                calls.append(step)
+                raise RuntimeError("transient scheduler startup failure")
+            calls.append(step)
+
+        def settings():
+            attempt("settings")
+            return 600
+
+        def run_schedules():
+            calls.append("schedules")
+            loop.call_soon_threadsafe(stop.set)
+
+        monkeypatch.setattr(scheduler, "SCHEDULER_INTERVAL_SECONDS", 0)
+        monkeypatch.setattr(
+            scheduler, "requeue_interrupted_source_initializations", lambda: attempt("requeue")
+        )
+        monkeypatch.setattr(scheduler, "configured_source_check_interval_seconds", settings)
+        monkeypatch.setattr(
+            scheduler, "run_queued_source_initializations_once", lambda: attempt("initializations")
+        )
+        monkeypatch.setattr(scheduler, "run_due_source_checks_once", lambda: attempt("observations"))
+        monkeypatch.setattr(scheduler, "run_due_schedules_once", run_schedules)
+
+        await asyncio.wait_for(scheduler.scheduler_loop(stop), timeout=5)
+        expected = ["requeue", "settings", "initializations", "observations", "schedules"]
+        expected.insert(expected.index(failing_step), failing_step)
+        assert calls == expected
+
+    asyncio.run(run_scheduler())
 
 
 def test_source_refresh_guard_rejects_overlap_and_releases_afterwards():
@@ -634,6 +678,109 @@ def test_sources_workspace_query_count_is_constant_with_source_count():
 
         assert one_source_queries == many_source_queries
         assert many_source_queries <= 7  # One bulk admission-summary query for all Log sources.
+    finally:
+        session.close()
+
+
+def test_sources_workspace_views_preserve_statuses_and_dependency_versions():
+    session, local_logs = _sync_session()
+    try:
+        now = datetime(2026, 7, 21, 12, 0, tzinfo=timezone.utc)
+        local_logs.updated_at = now
+        cloud_logs = EnvironmentSource(
+            environment_id=local_logs.environment_id,
+            source_kind="logs",
+            uri="s3://fixture/logs",
+            storage_provider="s3",
+            storage_auth_mode="ambient",
+            source_config_json='{"check":true}',
+            updated_at=now,
+        )
+        metadata = EnvironmentSource(
+            environment_id=local_logs.environment_id,
+            source_kind="metadata",
+            uri="metadata/fixture.json",
+            updated_at=now,
+        )
+        session.add_all([cloud_logs, metadata])
+        session.flush()
+        cloud_due = now + timedelta(minutes=10)
+        session.add_all([
+            SourceObservation(source_id=local_logs.id, next_observation_at=now),
+            SourceObservation(
+                source_id=cloud_logs.id,
+                last_outcome="unchanged",
+                next_observation_at=cloud_due,
+                pending_changes=False,
+            ),
+            LogFileManifest(
+                source_id=cloud_logs.id,
+                file_uri="s3://fixture/logs/fixture.jsonl",
+                file_kind="job",
+                revision_json='{"mtime_ns": 1784635200000000000, "size": 4}',
+                status="ready",
+                last_seen_at=now,
+            ),
+            SyncJob(
+                environment_id=cloud_logs.environment_id,
+                source_id=cloud_logs.id,
+                source_kind="logs",
+                job_type="manual_refresh",
+                status="succeeded",
+                result_json='{"rows":101}',
+                started_at=now,
+                completed_at=now,
+            ),
+        ])
+        session.commit()
+        session.expire_all()
+
+        full = workspace.sources_workspace(session, local_logs.environment_id)
+        summary = workspace.sources_workspace_log_summary(session, local_logs.environment_id)
+        assert summary.keys() == full.keys()
+        assert summary["schema_version"] == full["schema_version"] == "sources-workspace.v1"
+        assert [source["id"] for source in full["metadata_sources"]] == [metadata.id]
+        assert summary["metadata_sources"] == summary["sql_sources"] == summary["code_artifacts"] == []
+        assert [source["id"] for source in full["log_sources"]] == [local_logs.id, cloud_logs.id]
+        assert summary["log_sources"] == full["log_sources"]
+        assert full["earliest_cloud_due_at"] == summary["earliest_cloud_due_at"] == cloud_due
+        assert [status["source_id"] for status in full["statuses"]] == [
+            local_logs.id, cloud_logs.id, metadata.id,
+        ]
+        assert [status["freshness"]["state"] for status in full["statuses"]] == [
+            "not_synced", "current", "not_synced",
+        ]
+        assert full["statuses"][1]["sync_execution"]["result"] == {"rows": 101}
+        compact_statuses = []
+        for status in full["statuses"][:2]:
+            compact = {**status, "sync_execution": dict(status["sync_execution"])}
+            del compact["sync_execution"]["result"]
+            compact_statuses.append(compact)
+        assert summary["statuses"] == compact_statuses
+
+        def source_versions(sources):
+            return [
+                {
+                    "id": source.id,
+                    "kind": source.source_kind,
+                    "uri": source.uri,
+                    "enabled": source.enabled,
+                    "config": source.source_config_json,
+                    "storage_provider": source.storage_provider,
+                    "storage_auth_mode": source.storage_auth_mode,
+                    "updated_at": source.updated_at,
+                }
+                for source in sources
+            ]
+
+        versions = source_versions([local_logs, cloud_logs, metadata])
+        expected_payloads = [
+            {"sources": versions, "statuses": full["statuses"]},
+            {"view": "logs-summary", "sources": versions[:2], "statuses": compact_statuses},
+        ]
+        for view, payload in zip((full, summary), expected_payloads, strict=True):
+            canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+            assert view["dependency_version"] == hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     finally:
         session.close()
 

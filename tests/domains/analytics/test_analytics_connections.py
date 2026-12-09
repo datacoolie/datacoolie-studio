@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+import hashlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event, current_thread
+from types import SimpleNamespace
 
+import duckdb
 import pytest
 
-from datacoolie_studio.domains.analytics import access
+from datacoolie_studio.domains.analytics import access, cache_state, maintenance, publication, schema
 from datacoolie_studio.domains.analytics.errors import AnalyticsRebuildRequired
+from datacoolie_studio.domains.analytics_upgrade.recovery import analytics_swap_completed
+from tests.support.monitoring_fixture import build_analytics_fixture
 
 
 def test_managed_connection_applies_effective_duckdb_resource_limits(
@@ -40,7 +47,7 @@ def test_managed_connection_and_settings_report_same_auto_budget(monkeypatch, tm
         assert connection.execute("SELECT current_setting('memory_limit')").fetchone()[0] == '1.3 GiB'
 
 
-@pytest.mark.parametrize('outcome', ['ready', 'consumer_error', 'unavailable', 'upgrade_error', 'begin_error', 'rollback_error'])
+@pytest.mark.parametrize('outcome', ['ready', 'consumer_error', 'unavailable', 'upgrade_error', 'begin_error', 'prepare_error'])
 def test_snapshot_reader_always_closes_and_releases_transaction(monkeypatch, tmp_path, outcome):
     database = tmp_path / 'analytics.duckdb'
     database.touch()
@@ -52,7 +59,7 @@ def test_snapshot_reader_always_closes_and_releases_transaction(monkeypatch, tmp
 
         def execute(self, command):
             self.commands.append(command)
-            if (outcome == 'begin_error' and command == 'BEGIN TRANSACTION') or (outcome == 'rollback_error' and command == 'ROLLBACK'):
+            if outcome == 'begin_error':
                 raise RuntimeError(outcome)
 
         def close(self):
@@ -71,8 +78,13 @@ def test_snapshot_reader_always_closes_and_releases_transaction(monkeypatch, tmp
     monkeypatch.setattr(access, 'materialization_token_from_connection', token)
     monkeypatch.setattr(access, '_upgrade_error', lambda source_ids: upgrade_error if outcome == 'upgrade_error' else None)
 
+    def prepare(conn):
+        assert conn is connection
+        if outcome == 'prepare_error':
+            raise RuntimeError(outcome)
+
     def consume():
-        with access.reader([1], snapshot=True) as result:
+        with access.reader([1], prepare_connection=prepare) as result:
             if outcome == 'unavailable':
                 assert result[0] is None and result[1] == []
                 assert ':unavailable:not_ready:1' in result[2]
@@ -84,10 +96,83 @@ def test_snapshot_reader_always_closes_and_releases_transaction(monkeypatch, tmp
     if outcome == 'upgrade_error':
         with pytest.raises(AnalyticsRebuildRequired, match='upgrading'):
             consume()
-    elif outcome in {'consumer_error', 'begin_error', 'rollback_error'}:
+    elif outcome in {'consumer_error', 'begin_error', 'prepare_error'}:
         with pytest.raises(RuntimeError, match=outcome):
             consume()
     else:
         consume()
     assert connection.closed
-    assert connection.commands == (['BEGIN TRANSACTION'] if outcome == 'begin_error' else ['BEGIN TRANSACTION', 'ROLLBACK'])
+    assert connection.commands == ([] if outcome == 'prepare_error' else ['BEGIN TRANSACTION READ ONLY'])
+
+
+@pytest.mark.parametrize("operation", ["swap", "clear"])
+def test_live_reader_admission_waits_for_file_maintenance(studio_paths, monkeypatch, operation):
+    live = studio_paths.analytics_path
+    candidate = access.candidate_path(live)
+    build_analytics_fixture(live, source_ids=[7], dataflow_rows=5)
+    if operation == "swap":
+        build_analytics_fixture(candidate, source_ids=[7], dataflow_rows=10)
+        with duckdb.connect(str(live), read_only=True) as conn:
+            publication_id = cache_state.analytics_meta(conn, include_publication_id=True)["publication_id"]
+        assert publication_id is not None
+        with duckdb.connect(str(candidate)) as conn:
+            # A candidate copied from live can keep the prior publication ID.
+            conn.execute(f"UPDATE {schema.ANALYTICS_META_TABLE} SET publication_id = ?", [publication_id])
+            assert access.materialization_token_from_connection(conn, [7]) == access.materialization_token([7])
+        publication.validate_analytics_candidate(candidate, [7])
+
+    draining = Event()
+    waiting_reader = Event()
+    wait = access.analytics_connections._condition.wait
+
+    def observe_wait(timeout=None):
+        name = current_thread().name
+        if name.startswith("cache-maintenance"):
+            draining.set()
+        elif name.startswith("queued-reader"):
+            waiting_reader.set()
+        return wait(timeout)
+
+    monkeypatch.setattr(access.analytics_connections._condition, "wait", observe_wait)
+
+    def maintain():
+        if operation == "clear":
+            return maintenance.clear_cache()
+        return access.swap_candidate(candidate, live)
+
+    def read_count():
+        with access.reader([7]) as (conn, _, token):
+            return (None if conn is None else count(conn)), token
+
+    def count(conn):
+        return conn.execute(f"SELECT count(*) FROM {schema.DATAFLOW_TABLE}").fetchone()[0]
+
+    with (
+        ThreadPoolExecutor(max_workers=1, thread_name_prefix="cache-maintenance") as maintenance_thread,
+        ThreadPoolExecutor(max_workers=1, thread_name_prefix="queued-reader") as reader_thread,
+    ):
+        with access.reader([7]) as (old, _, old_token):
+            assert count(old) == 5
+            changing = maintenance_thread.submit(maintain)
+            assert draining.wait(15)
+            queued = reader_thread.submit(read_count)
+            assert waiting_reader.wait(15)
+            assert not changing.done() and not queued.done()
+            assert count(old) == 5
+        result = changing.result(timeout=15)
+        observed, token = queued.result(timeout=15)
+
+    if operation == "clear":
+        assert result["deleted_files"] >= 1
+        assert observed is None and ":unavailable:missing_database:" in token
+        assert not live.exists()
+    else:
+        assert observed == 10
+        assert token != old_token
+        retained = Path(result["path"])
+        assert hashlib.sha256(retained.read_bytes()).hexdigest() == result["sha256"]
+        with duckdb.connect(str(retained), read_only=True) as before:
+            assert count(before) == 5
+            assert access.materialization_token_from_connection(before, [7]) == old_token
+        upgrade = SimpleNamespace(state="publishing", candidate_path=str(candidate))
+        assert analytics_swap_completed(live, upgrade)

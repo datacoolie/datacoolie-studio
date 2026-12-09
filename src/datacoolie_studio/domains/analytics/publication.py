@@ -20,6 +20,7 @@ def publish_generation(
     job_column_types: dict[str, str],
     published_at: datetime,
     source_ids: list[int] | None = None,
+    generation_floor: int = 0,
 ) -> None:
     """Finalize derived serving facts and advance the published generation."""
     rebuild_monitoring_serving_facts(
@@ -42,12 +43,12 @@ def publish_generation(
         f"""
         UPDATE {schema.ANALYTICS_META_TABLE}
         SET schema_version = ?,
-            generation = generation + 1,
+            generation = greatest(generation + 1, ?::BIGINT),
             build_state = 'ready',
             published_at = ?::TIMESTAMPTZ
         WHERE singleton_id = 1
         """,
-        [schema.ANALYTICS_SCHEMA_VERSION, published_at.isoformat()],
+        [schema.ANALYTICS_SCHEMA_VERSION, generation_floor, published_at.isoformat()],
     )
 
 
@@ -184,7 +185,7 @@ def validate_analytics_candidate(
 
     from datacoolie_studio.domains.analytics import access as analytics_access
 
-    if not analytics_access.cache_is_ready(candidate_path):
+    if not analytics_access.cache_is_ready(candidate_path, native_read_only=True):
         raise RuntimeError("Analytics rebuild candidate did not create the current typed schema")
     conn = analytics_access.connect(candidate_path, read_only=True)
     try:

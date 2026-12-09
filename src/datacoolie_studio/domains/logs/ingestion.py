@@ -7,6 +7,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any, Callable
 
+import duckdb
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -19,9 +20,8 @@ from datacoolie_studio.db.models import (
     utc_now,
 )
 from datacoolie_studio.domains.analytics import access as analytics_access
-from datacoolie_studio.domains.analytics import cache_state as analytics_cache_state
 from datacoolie_studio.domains.analytics import contracts as analytics_contracts
-from datacoolie_studio.domains.analytics import schema as analytics_schema
+from datacoolie_studio.domains.analytics.errors import AnalyticsRebuildRequired
 from datacoolie_studio.domains.analytics import store as analytics_store
 from datacoolie_studio.domains.analytics import ownership as analytics_ownership
 from datacoolie_studio.domains.logs.discovery import LogSyncSpec
@@ -730,17 +730,15 @@ def _analytics_cache_has_source(
     database_path: Path | None = None,
 ) -> bool:
     path = database_path or analytics_database_path()
-    if not path.exists() or not analytics_access.cache_is_ready(path):
-        return False
-    conn = analytics_access.connect(path, read_only=True)
     try:
-        meta = analytics_cache_state.analytics_meta(conn)
-        return bool(
-            meta
-            and meta["schema_version"] == analytics_schema.ANALYTICS_SCHEMA_VERSION
-            and meta["build_state"] == "ready"
-            and source_id in analytics_cache_state.cache_source_ids(conn)
-        )
+        conn = analytics_access.connect_read_snapshot(path)
+    except (FileNotFoundError, duckdb.Error):
+        return False
+    try:
+        analytics_access.materialization_token_from_connection(conn, [source_id])
+        return True
+    except (AnalyticsRebuildRequired, duckdb.Error):
+        return False
     finally:
         conn.close()
 

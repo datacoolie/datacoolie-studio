@@ -1,9 +1,16 @@
 from __future__ import annotations
 
+import asyncio
+import re
+from contextlib import contextmanager
+from threading import Event
+from types import SimpleNamespace
+
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from datacoolie_studio import main
 from datacoolie_studio.main import app, spa_fallback
 from tests.support.paths import REPOSITORY_ROOT
 
@@ -17,11 +24,105 @@ def test_spa_root_deep_link_and_root_asset_are_served_from_static_package():
 
     assert root.status_code == 200
     assert root.headers["content-type"].startswith("text/html")
+    assert root.headers["cache-control"] == "no-cache"
     assert deep_link.status_code == 200
     assert deep_link.content == root.content
+    assert deep_link.headers["cache-control"] == "no-cache"
     assert favicon.status_code == 200
     assert favicon.headers["content-type"] == "image/png"
+    assert favicon.headers["cache-control"] == "no-cache"
     assert favicon.content.startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_vite_assets_are_immutable_including_conditional_responses():
+    client = TestClient(app)
+    index = client.get("/").text
+    asset = re.search(r'src="(/assets/[^"]+\.js)"', index)
+    assert asset is not None
+    path = asset.group(1)
+
+    served = client.get(path)
+    assert served.status_code == 200
+    assert served.headers["cache-control"] == "public, max-age=31536000, immutable"
+
+    unchanged = client.get(path, headers={"If-None-Match": served.headers["etag"]})
+    assert unchanged.status_code == 304
+    assert unchanged.headers["cache-control"] == served.headers["cache-control"]
+
+    missing = client.get("/assets/missing-AbCd0123.js")
+    assert missing.status_code == 404
+    assert "cache-control" not in missing.headers
+    assert "cache-control" not in client.get("/health").headers
+
+
+@pytest.mark.parametrize("cancel_lifespan", [False, True])
+def test_lifespan_drains_inflight_work_before_releasing_ownership(monkeypatch, cancel_lifespan):
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        thread_started = asyncio.Event()
+        thread_release = Event()
+        leave_lifespan = asyncio.Event()
+        stopped = asyncio.Event()
+        events = []
+
+        @contextmanager
+        def ownership():
+            try:
+                yield
+            finally:
+                events.append("ownership released")
+
+        async def scheduler(stop_event):
+            await stop_event.wait()
+            stopped.set()
+            if not cancel_lifespan:
+                raise RuntimeError("scheduler failed")
+
+        def work():
+            loop.call_soon_threadsafe(thread_started.set)
+            assert thread_release.wait(timeout=5)
+            events.append("thread completed")
+
+        async def upgrade(_stop_event):
+            await asyncio.to_thread(work)
+
+        monkeypatch.setattr(main, "analytics_process_ownership", ownership)
+        monkeypatch.setattr(main, "init_db", lambda: None)
+        monkeypatch.setattr(main, "create_session", lambda: SimpleNamespace(close=lambda: None))
+        monkeypatch.setattr(main, "reconcile_metadata_write_operations", lambda _: {"errors": []})
+        monkeypatch.setattr(main, "cleanup_orphaned_metadata_artifacts", lambda _: None)
+        monkeypatch.setattr(main, "reconcile_orphaned_sync_jobs", lambda _: None)
+        monkeypatch.setattr(main, "reconcile_orphaned_analytics_cache", lambda _: None)
+        monkeypatch.setattr(main, "cleanup_orphaned_staging", lambda: {"errors": []})
+        monkeypatch.setattr(main, "scheduler_loop", scheduler)
+        monkeypatch.setattr(main, "analytics_upgrade_loop", upgrade)
+
+        async def run_lifespan():
+            async with main.lifespan(app):
+                await leave_lifespan.wait()
+
+        lifespan_task = asyncio.create_task(run_lifespan())
+        try:
+            await asyncio.wait_for(thread_started.wait(), timeout=5)
+            leave_lifespan.set()
+            await asyncio.wait_for(stopped.wait(), timeout=5)
+            if cancel_lifespan:
+                lifespan_task.cancel()
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(lifespan_task), timeout=0.02)
+            assert not events
+        finally:
+            thread_release.set()
+
+        if cancel_lifespan:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(lifespan_task, timeout=5)
+        else:
+            with pytest.raises(RuntimeError, match="scheduler failed"):
+                await asyncio.wait_for(lifespan_task, timeout=5)
+        assert events == ["thread completed", "ownership released"]
+
+    asyncio.run(scenario())
 
 
 def test_unknown_api_path_does_not_fall_through_to_spa():
