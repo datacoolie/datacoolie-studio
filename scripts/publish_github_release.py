@@ -10,6 +10,15 @@ from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
 
+CHECKSUM_TABLE = re.compile(
+    r"^[ \t]*\|[ \t]*(?:CI[ \t]+)?(?:Artifact|File(?:[ \t]*Name)?)[ \t]*"
+    r"\|[ \t]*SHA-?256[ \t]*\|[ \t]*\r?\n"
+    r"[ \t]*\|[ \t]*:?-{3,}:?[ \t]*\|[ \t]*:?-{3,}:?[ \t]*\|[ \t]*"
+    r"(?:\r?\n[ \t]*\|[^|\r\n]*\|[^|\r\n]*\|[ \t]*)*",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
 def gh_api(endpoint, *options, method="GET", payload=None):
     command = ["gh", "api", endpoint, "--method", method, *options]
     body = None
@@ -67,6 +76,35 @@ def check_assets(endpoint, digests):
             raise RuntimeError(f"GitHub Release asset {name} does not match the PyPI artifact")
 
 
+def with_distribution_checksums(body: str | None, digests: dict[str, str]) -> str:
+    notes = body or ""
+    newline = "\r\n" if "\r\n" in notes else "\n"
+    rows = {
+        name: f"| `{name}` | `{digest.removeprefix('sha256:')}` |"
+        for name, digest in sorted(digests.items())
+    }
+    missing = set(rows)
+
+    def update_table(match: re.Match[str]) -> str:
+        header, divider, *entries = match[0].splitlines()
+        for index, entry in enumerate(entries):
+            name = entry.strip().split("|")[1].strip().strip("`")
+            if name in rows:
+                entries[index] = rows[name]
+                missing.discard(name)
+        return newline.join((header, divider, *entries))
+
+    notes = CHECKSUM_TABLE.sub(update_table, notes)
+    if not missing:
+        return notes
+    new_rows = newline.join(rows[name] for name in sorted(missing))
+    table = CHECKSUM_TABLE.search(notes)
+    if table is not None:
+        return notes[:table.end()] + newline + new_rows + notes[table.end():]
+    table_text = newline.join(("## Distribution checksums", "", "| Artifact | SHA-256 |", "| --- | --- |", new_rows))
+    return notes.rstrip() + (newline * 2 if notes.strip() else "") + table_text + newline
+
+
 def publish_release(repo, tag, commit, directory, digests):
     check_tag(tag, commit)
     version = tag.removeprefix("v")
@@ -121,7 +159,11 @@ def publish_release(repo, tag, commit, directory, digests):
         if current["tag_name"] != tag or not current["draft"]:
             raise RuntimeError("GitHub release changed before publication")
         check_tag(tag, commit)
-        release = gh_api(endpoint, method="PATCH", payload={"draft": False, "make_latest": "true"})
+        release = gh_api(endpoint, method="PATCH", payload={
+            "draft": False,
+            "make_latest": "true",
+            "body": with_distribution_checksums(current.get("body"), digests),
+        })
         if release["draft"] or release["tag_name"] != tag:
             raise RuntimeError("GitHub did not publish the expected release")
 

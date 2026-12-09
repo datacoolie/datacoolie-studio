@@ -263,8 +263,8 @@ def github_release(script_module_loader, tmp_path, monkeypatch):
                 release["draft"] = False
             return release.copy()
         if endpoint == RELEASE and method == "PATCH":
-            assert payload == {"draft": False, "make_latest": "true"}
-            release["draft"] = False
+            assert payload["draft"] is False and payload["make_latest"] == "true"
+            release.update(payload)
             return release.copy()
         raise AssertionError((endpoint, options, method, payload))
 
@@ -281,10 +281,54 @@ def github_release(script_module_loader, tmp_path, monkeypatch):
 def test_release_replaces_stale_draft_wheel_before_publishing(github_release, tmp_path):
     module, release, assets, requests, _ = github_release
     module.publish_release(REPO, TAG, COMMIT, tmp_path, DIGESTS)
-    assert not release["draft"] and release["body"] == "Owner release notes"
+    assert not release["draft"] and release["body"].startswith("Owner release notes")
     assert assets[WHEEL]["digest"] == DIGESTS[WHEEL]
     assert assets[SDIST]["id"] == 22 and assets["notes.txt"]["id"] == 23
+    assert release["body"].count("| Artifact | SHA-256 |") == 1
+    for name, digest in DIGESTS.items():
+        assert f"| `{name}` | `{digest.removeprefix('sha256:')}` |" in release["body"]
     assert requests.index(("POST", UPLOAD + "?name=" + WHEEL)) < requests.index(("PATCH", RELEASE))
+
+
+def test_release_replaces_old_checksums_in_draft_notes(github_release, tmp_path):
+    module, release, _, _, _ = github_release
+    old_wheel, old_sdist, other_digest = "1" * 64, "2" * 64, "3" * 64
+    release["body"] = (
+        "Owner release notes\n\n"
+        "## Review artifacts\n\n"
+        "| Artifact | SHA-256 |\n"
+        "| --- | --- |\n"
+        f"| `{WHEEL}` | `{old_wheel}` |\n"
+        f"| `{SDIST}` | `{old_sdist}` |\n"
+        f"| `notes.txt` | `{other_digest}` |\n\n"
+        "More release notes.\n"
+    )
+    module.publish_release(REPO, TAG, COMMIT, tmp_path, DIGESTS)
+    assert not release["draft"]
+    assert release["body"].count("| Artifact | SHA-256 |") == 1
+    for name, digest in DIGESTS.items():
+        assert f"| `{name}` | `{digest.removeprefix('sha256:')}` |" in release["body"]
+    assert old_wheel not in release["body"] and old_sdist not in release["body"]
+    assert f"| `notes.txt` | `{other_digest}` |" in release["body"]
+    assert release["body"].startswith("Owner release notes\n")
+    assert release["body"].endswith("More release notes.\n")
+
+
+def test_release_notes_complete_a_partial_checksum_table(script_module_loader):
+    module = script_module_loader("scripts/publish_github_release.py", "studio_github_release")
+    notes = (
+        "Owner release notes\r\n\r\n"
+        "| File name | SHA256 |\r\n"
+        "| :--- | ---: |\r\n"
+        f"| {WHEEL} | {'1' * 64} |\r\n\r\n"
+        "More release notes.\r\n"
+    )
+    updated = module.with_distribution_checksums(notes, DIGESTS)
+    assert "## Distribution checksums" not in updated
+    for name, digest in DIGESTS.items():
+        assert f"| `{name}` | `{digest.removeprefix('sha256:')}` |\r\n" in updated
+    assert updated.endswith("\r\n\r\nMore release notes.\r\n")
+    assert module.with_distribution_checksums(updated, DIGESTS) == updated
 
 
 def test_release_creates_draft_and_uploads_both_files(github_release, tmp_path):
