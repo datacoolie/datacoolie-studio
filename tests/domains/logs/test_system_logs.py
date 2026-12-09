@@ -9,6 +9,7 @@ from pathlib import Path
 from datacoolie_studio.db.models import EnvironmentSource, LogFileManifest
 from datacoolie_studio.db.session import create_session, init_db
 from datacoolie_studio.domains.logs.file_state import revision_json
+from datacoolie_studio.domains.logs.reader import SystemLogScanStats, read_system_log_file
 from datacoolie_studio.domains.logs.system_logs import system_log_records
 from datacoolie_studio.domains.storage.adapters import LocalStorageAdapter
 
@@ -32,6 +33,27 @@ def _row(session_id: str, timestamp: str, message: str) -> dict[str, object]:
         "logger": "test",
         "msg": message,
     })
+
+
+def test_chronological_prefix_rejects_a_file_with_a_late_fatal_record(tmp_path):
+    path = tmp_path / "system.json"
+    _write_system_file(path, [
+        _row("session-a", "2026-09-17T00:03:00+00:00", "later"),
+        _row("session-a", "2026-09-17T00:01:00+00:00", "earlier"),
+    ])
+    stats = SystemLogScanStats()
+
+    rows, total, errors = read_system_log_file(str(path), chronological=True, limit=1, scan_stats=stats)
+    assert [(row["msg"], row["_record_line"]) for row in rows] == [("earlier", 2)]
+    assert total == stats.admitted_records == 2
+    assert not errors
+
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write("invalid\n")
+    rows, total, errors = read_system_log_file(str(path), chronological=True, limit=1, scan_stats=stats)
+    assert rows == []
+    assert total == stats.admitted_records == 0
+    assert [error["code"] for error in errors] == ["invalid_json"]
 
 
 def test_system_log_query_unions_batch_parts_before_global_pagination(
