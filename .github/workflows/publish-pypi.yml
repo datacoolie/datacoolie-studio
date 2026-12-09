@@ -13,6 +13,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: publish-pypi-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   verify:
     if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
@@ -24,6 +28,9 @@ jobs:
     needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      release_commit: ${{ steps.release_source.outputs.commit }}
+      distribution_digests: ${{ steps.distributions.outputs.digests }}
     # PyPI attestations require this registered workflow to be the top-level
     # caller, in addition to the repo:<owner>/<repo>:environment:pypi subject.
     environment:
@@ -44,8 +51,10 @@ jobs:
           python-version: "3.11"
 
       - name: Verify release tag matches package version
+        id: release_source
         env:
           STUDIO_RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          STUDIO_VERIFIED_COMMIT: ${{ needs.verify.outputs.verified_commit }}
         run: |
           python - <<'PY'
           import os
@@ -69,7 +78,11 @@ jobs:
           head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
           if tag_commit != head:
               raise SystemExit("Release checkout does not match the requested tag.")
+          if head != os.environ["STUDIO_VERIFIED_COMMIT"]:
+              raise SystemExit("Release tag does not match the CI build commit.")
           subprocess.run(["git", "merge-base", "--is-ancestor", head, "origin/main"], check=True)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"commit={head}", file=output)
           PY
 
       # The caller requires successful verification; publish its same-run artifacts.
@@ -79,10 +92,14 @@ jobs:
           name: python-distributions
           path: dist
 
-      - name: Check verified distribution versions
+      - name: Check and hash verified distributions
+        id: distributions
         run: |
           python - <<'PY'
+          import json
+          import os
           from pathlib import Path
+          from hashlib import file_digest
           import tomllib
 
           with open("pyproject.toml", "rb") as file:
@@ -94,6 +111,12 @@ jobs:
           actual = {path.name for path in Path("dist").iterdir()}
           if actual != expected:
               raise SystemExit(f"Unexpected verified artifacts: {sorted(actual)}")
+          digests = {}
+          for name in sorted(expected):
+              with (Path("dist") / name).open("rb") as distribution:
+                  digests[name] = "sha256:" + file_digest(distribution, "sha256").hexdigest()
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"digests={json.dumps(digests, separators=(',', ':'))}", file=output)
           PY
 
       - name: Publish to PyPI
@@ -104,5 +127,7 @@ jobs:
     uses: ./.github/workflows/release.yml
     with:
       tag: ${{ inputs.tag || github.ref_name }}
+      release_commit: ${{ needs.publish.outputs.release_commit }}
+      distribution_digests: ${{ needs.publish.outputs.distribution_digests }}
     permissions:
       contents: write

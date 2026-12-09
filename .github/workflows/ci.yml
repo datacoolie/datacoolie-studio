@@ -6,6 +6,10 @@ on:
       ref:
         type: string
         required: false
+    outputs:
+      verified_commit:
+        description: Commit used to build the verified distributions
+        value: ${{ jobs.release.outputs.verified_commit }}
   push:
     branches: [main]
   pull_request:
@@ -19,8 +23,11 @@ jobs:
     # The locked Playwright browser installer supports Ubuntu 24.04.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      verified_commit: ${{ steps.source.outputs.commit }}
     steps:
-      - uses: actions/checkout@v4
+      - id: source
+        uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.ref }}
 
