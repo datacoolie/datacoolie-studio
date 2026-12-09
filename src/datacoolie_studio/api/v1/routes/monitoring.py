@@ -168,7 +168,7 @@ def get_monitoring_dataflow_registry(
         log_session_id,
     )
     filters, as_of = _registry_time_scope(filters, asOf, timezone_context["timezone"])
-    with analytics_reader(paths, snapshot=True) as analytics_context:
+    with analytics_reader(paths) as analytics_context:
         result = monitoring_dataflow_registry(
             paths,
             filters=filters,
@@ -275,7 +275,7 @@ def get_monitoring_dataflow_registry_detail(
     ):
         comparison_filters["investigateKind"] = ""
         comparison_filters["investigateValue"] = ""
-    with analytics_reader(paths, snapshot=True) as analytics_context:
+    with analytics_reader(paths) as analytics_context:
         result = monitoring_dataflow_registry(
             paths,
             filters=comparison_filters,
@@ -369,7 +369,7 @@ def get_monitoring_page(
         log_session_id,
     )
     uses_identity = page == "maintenance" or filters.get('investigateKind') == 'physical_destination'
-    with analytics_reader(paths, snapshot=uses_identity) as analytics_context:
+    with analytics_reader(paths) as analytics_context:
         identity_request = DestinationIdentityRequest.capture(session, environment_id, analytics_context) if uses_identity else None
         cache_key = monitoring_page_cache_key(
             session,
@@ -736,12 +736,13 @@ def get_monitoring_filter_options(
 )
 def get_latest_status(environment_id: int, request: Request, response: Response, session: Session = Depends(get_session)):
     paths = source_repository.list_sources(session, environment_id, "logs")
-    etag = latest_status_etag(session, paths)
-    if request.headers.get("if-none-match") == etag:
-        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "private, must-revalidate"})
-    response.headers["ETag"] = etag
-    response.headers["Cache-Control"] = "private, must-revalidate"
-    return latest_status(paths, session=session)
+    with analytics_reader(paths) as analytics_context:
+        etag = latest_status_etag(analytics_context[2])
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "private, must-revalidate"})
+        response.headers["ETag"] = etag
+        response.headers["Cache-Control"] = "private, must-revalidate"
+        return latest_status(paths, session=session, analytics_context=analytics_context)
 
 
 @router.get(

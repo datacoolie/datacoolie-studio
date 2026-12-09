@@ -184,7 +184,7 @@ def validate_analytics_candidate(
 
     from datacoolie_studio.domains.analytics import access as analytics_access
 
-    if not analytics_access.cache_is_ready(candidate_path):
+    if not analytics_access.cache_is_ready(candidate_path, native_read_only=True):
         raise RuntimeError("Analytics rebuild candidate did not create the current typed schema")
     conn = analytics_access.connect(candidate_path, read_only=True)
     try:

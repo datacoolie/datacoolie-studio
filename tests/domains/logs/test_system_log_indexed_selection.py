@@ -96,6 +96,23 @@ def test_indexed_preview_and_download_read_all_job_parts_only(
         assert [item["row_count"] for item in first_page["files"]] == [2, 3]
         assert read_files == [snapshot.name, part.name] * 2
         assert not first_page["errors"]
+        combined_scope = dict(job_id="job-1", log_session_scope="exact", log_session_id="session-a")
+        middle = system_log_records(session, [source_b, source], **combined_scope, limit=2, offset=1)
+        last = system_log_records(session, [source_b, source], **combined_scope, limit=2, offset=3)
+        beyond = system_log_records(session, [source_b, source], **combined_scope, limit=2, offset=10)
+        assert middle["total"] == last["total"] == beyond["total"] == 4
+        assert [
+            (row["_source_id"], row["_file_uri"], row["_record_line"], row["raw_record_json"])
+            for row in middle["records"]
+        ] == [
+            (source.id, part.as_posix(), line_number, duplicate.decode().rstrip("\n"))
+            for line_number in (1, 2)
+        ]
+        assert [(row["_source_id"], row["msg"]) for row in last["records"]] == [
+            (source_b.id, "other source"),
+        ]
+        assert beyond["records"] == []
+        assert beyond["files"] == middle["files"]
         read_files.clear()
         searched = system_log_records(session, [source], **scope, q="no-match")
         assert searched["total"] == 0

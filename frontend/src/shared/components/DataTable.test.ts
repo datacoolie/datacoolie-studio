@@ -147,6 +147,23 @@ describe("DataTable sizing", () => {
     expect(widths).toEqual(renderedWidths);
   });
 
+  it("sorts mixed values and keeps case-insensitive labels in numeric order", () => {
+    const rows = [
+      { id: "tenth", name: "Source 10" },
+      { id: "second", name: "Source 2" },
+      { id: "same", name: "source 2" },
+      { id: "missing", name: null },
+      { id: "number", name: 3 }
+    ];
+    const columns: Array<TableColumn<(typeof rows)[number]>> = [
+      { key: "name", label: "Name", sortable: true }
+    ];
+
+    const sorted = monitoringTableTestUtils.sortRows(rows, columns, { sortBy: "name", sortDir: "asc" });
+
+    expect(sorted.map((row) => row.id)).toEqual(["missing", "number", "second", "same", "tenth"]);
+  });
+
   it("sorts large decimal-string metrics without narrowing through Number", () => {
     const rows: Array<Record<string, unknown>> = [
       { id: "larger", count: "9007199254740993" },

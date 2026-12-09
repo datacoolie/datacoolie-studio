@@ -106,10 +106,11 @@ def reconcile_orphaned_analytics_cache(session: Session) -> dict[str, Any]:
 
 def _cached_analytics_source_ids() -> set[int]:
     path = analytics_maintenance.analytics_database_path()
-    if not path.exists():
-        return set()
     with analytics_access.analytics_maintenance_lock:
-        connection = analytics_access.connect(path, read_only=True)
+        try:
+            connection = analytics_access.connect_read_snapshot(path)
+        except FileNotFoundError:
+            return set()
         try:
             return cache_state.cache_source_ids(connection)
         finally:

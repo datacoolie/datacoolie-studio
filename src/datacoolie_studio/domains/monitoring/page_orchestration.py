@@ -119,7 +119,7 @@ def monitoring_page_evidence(
             view=view,
         )
 
-    with analytics_reader(paths, snapshot=uses_identity) as analytics_context:
+    with analytics_reader(paths) as analytics_context:
         identity_request = DestinationIdentityRequest.capture(session, environment_id, analytics_context) if uses_identity else None
         if identity_request is not None:
             identity_request.require_version(expected_identity_version)
@@ -265,5 +265,5 @@ def monitoring_dataflow_registry(
 
     if analytics_context is not None:
         return serve(analytics_context)
-    with analytics_reader(paths, snapshot=True) as context:
+    with analytics_reader(paths) as context:
         return serve(context)

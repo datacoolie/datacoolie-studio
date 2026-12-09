@@ -1,6 +1,4 @@
 import { lazy, Suspense, useEffect } from "react";
-import { MasterDataPage } from "../features/master-data/MasterDataPage";
-import { SourcesPage } from "../features/sources/SourcesPage";
 import { useEnvironmentOverviewQuery } from "../features/environments/environmentQueries";
 import { useLineageGraph } from "../features/lineage/lineageQueries";
 import { MonitoringRoute } from "../features/monitoring/MonitoringRoute";
@@ -16,7 +14,6 @@ import type { EnvironmentContext } from "../shared/api/domainTypes";
 import { toErrorMessage } from "../shared/lib/errors";
 import { useNotificationCenter } from "../shared/notifications/NotificationCenter";
 
-// Heavy, graph/chart-heavy pages are code-split so the initial bundle stays small.
 const MetadataExplorer = lazy(() =>
   import("../features/metadata-explorer/MetadataExplorer").then((module) => ({ default: module.MetadataExplorer }))
 );
@@ -37,6 +34,12 @@ const OverviewPage = lazy(() =>
 );
 const ProjectDetailPage = lazy(() =>
   import("../features/projects/ProjectDetailPage").then((module) => ({ default: module.ProjectDetailPage }))
+);
+const SourcesPage = lazy(() =>
+  import("../features/sources/SourcesPage").then((module) => ({ default: module.SourcesPage }))
+);
+const MasterDataPage = lazy(() =>
+  import("../features/master-data/MasterDataPage").then((module) => ({ default: module.MasterDataPage }))
 );
 
 interface ModuleViewProps {

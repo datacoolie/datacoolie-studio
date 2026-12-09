@@ -336,8 +336,10 @@ export const api = {
         { signal },
       ),
     ),
+  // The query cache owns Context deduplication. A mutation-triggered refresh
+  // needs a fresh transport even if the previous read is still finishing.
   getEnvironmentContext: (environmentId: number) =>
-    request<EnvironmentContext>(`${API_PREFIX}/environments/${environmentId}/context`),
+    fetchRequest<EnvironmentContext>(`${API_PREFIX}/environments/${environmentId}/context`),
   listMetadataSources: (environmentId: number) =>
     sourceListRequest(`${API_PREFIX}/environments/${environmentId}/metadata-sources`),
   addMetadataSource: (environmentId: number, payload: SourceCreateInput) =>

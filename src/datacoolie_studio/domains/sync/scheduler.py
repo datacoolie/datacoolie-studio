@@ -55,9 +55,13 @@ class ObservationRetryUnavailableError(RuntimeError):
 
 
 async def scheduler_loop(stop_event: asyncio.Event) -> None:
-    await asyncio.to_thread(requeue_interrupted_source_initializations)
+    interval_seconds = SCHEDULER_INTERVAL_SECONDS
+    requeue_pending = True
     while not stop_event.is_set():
         try:
+            if requeue_pending:
+                await asyncio.to_thread(requeue_interrupted_source_initializations)
+                requeue_pending = False
             interval_seconds = await asyncio.to_thread(configured_source_check_interval_seconds)
             await asyncio.to_thread(run_queued_source_initializations_once)
             await asyncio.to_thread(run_due_source_checks_once)

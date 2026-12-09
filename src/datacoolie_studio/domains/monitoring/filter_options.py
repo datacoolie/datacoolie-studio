@@ -49,7 +49,7 @@ def monitoring_filter_options(
 ) -> dict[str, Any]:
     del session
     scope = filter_time_scope(filters or {}, timezone_info)
-    with analytics_reader(paths, snapshot=True) as (conn, source_ids, generation):
+    with analytics_reader(paths) as (conn, source_ids, generation):
         if conn is None or not source_ids:
             return _payload({})
         context = (conn, source_ids, generation)

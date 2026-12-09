@@ -1,0 +1,1 @@
+import{n as e}from"./createLucideIcon-db8TuNKf.js";var t=e();function n({tone:e=`neutral`,children:n}){return(0,t.jsx)(`span`,{className:`ds-tag ds-tag-${e}`,children:n})}export{n as t};

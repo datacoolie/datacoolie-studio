@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 
 from datacoolie_studio.domains.analytics import access as analytics_access
 from datacoolie_studio.domains.analytics import maintenance as analytics_maintenance
@@ -10,6 +12,79 @@ from tests.api.v1.api_support import (
     SAMPLE_LOGS,
     _source_status,
 )
+
+
+def test_latest_status_etag_and_response_share_snapshot_during_publication(
+    studio_paths, studio_project_factory, tmp_path, monkeypatch
+):
+    from fastapi.testclient import TestClient
+
+    from datacoolie_studio.api.v1.routes import monitoring
+    from datacoolie_studio.db.models import EnvironmentSource
+    from datacoolie_studio.db.session import create_session
+    from datacoolie_studio.domains.analytics import contracts, store
+    from datacoolie_studio.main import app
+    from tests.support.v6_fixture import deepcopy_v6_rows
+
+    environment_id = studio_project_factory().environment_id
+    with create_session() as session:
+        source = EnvironmentSource(environment_id=environment_id, source_kind="logs", uri=str(tmp_path))
+        session.add(source)
+        session.flush()
+        source_id = source.id
+        session.commit()
+
+    source_file = tmp_path / "latest.ndjson"
+    def publish(run_id):
+        row = deepcopy_v6_rows("dataflow_snapshot.json")[0]
+        row.update(dataflow_id="fixture-flow", dataflow_run_id=run_id)
+        source_file.write_text(json.dumps(row) + "\n", encoding="utf-8")
+        revision = source_file.stat()
+        descriptor = contracts.LogFileDescriptor(
+            str(source_file), "dataflow_json",
+            json.dumps({"size": revision.st_size, "mtime_ns": revision.st_mtime_ns}),
+            str(source_file),
+        )
+        batch = contracts.LogPublishBatch(dataflow_files=(descriptor,))
+        result = store.publish_rows_batched(
+            source_id, [batch], [], [str(source_file)], database_path=studio_paths.analytics_path,
+        )
+        assert result["published"], result["errors"]
+
+    publish("before")
+    previous_token = analytics_access.materialization_token([source_id])
+    captured = Event()
+    published = Event()
+    latest_status = monitoring.latest_status
+
+    def wait_for_new_generation(*args, **kwargs):
+        captured.set()
+        assert published.wait(15)
+        return latest_status(*args, **kwargs)
+
+    monkeypatch.setattr(monitoring, "latest_status", wait_for_new_generation)
+    endpoint = f"/api/v1/environments/{environment_id}/monitoring/latest-status"
+    client = TestClient(app)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            response = worker.submit(client.get, endpoint)
+            try:
+                assert captured.wait(15), response.result(timeout=1).text
+                publish("after")
+            finally:
+                published.set()
+            before = response.result(timeout=15)
+        assert before.status_code == 200, before.text
+        assert before.headers["etag"] == monitoring.latest_status_etag(previous_token)
+        assert before.json()["latest_by_id"]["fixture-flow"]["dataflow_run_id"] == "before"
+
+        after = client.get(endpoint, headers={"If-None-Match": before.headers["etag"]})
+        assert after.status_code == 200, after.text
+        assert after.headers["etag"] != before.headers["etag"]
+        assert after.json()["latest_by_id"]["fixture-flow"]["dataflow_run_id"] == "after"
+        assert client.get(endpoint, headers={"If-None-Match": after.headers["etag"]}).status_code == 304
+    finally:
+        client.close()
 
 
 def test_monitoring_filter_counts_follow_range_and_reuse_cached_counts(tmp_path, monkeypatch):

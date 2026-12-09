@@ -35,7 +35,9 @@ export function App() {
   );
   const workspace = useStudioWorkspace(router, {
     onEnvironmentChanged: async (environmentId) => {
-      await queryClient.invalidateQueries({ queryKey: environmentQueryKeys.context(environmentId) }, { throwOnError: true });
+      const contextQuery = { queryKey: environmentQueryKeys.context(environmentId), exact: true };
+      await queryClient.cancelQueries(contextQuery);
+      await queryClient.invalidateQueries(contextQuery, { throwOnError: true });
     },
   });
 

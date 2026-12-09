@@ -76,8 +76,7 @@ def test_cache_hits_skip_count_query_and_new_generation_rebuilds(monkeypatch):
     with duckdb.connect() as conn:
         populate(conn)
         @contextmanager
-        def reader(paths, *, snapshot=False):
-            assert snapshot
+        def reader(paths):
             conn.execute('BEGIN TRANSACTION')
             try:
                 yield conn, [1], access.materialization_token_from_connection(conn, [1])
@@ -111,9 +110,8 @@ def test_publication_between_key_and_counts_cannot_mix_catalog_and_generation(tm
         populate(writer)
         with duckdb.connect(db) as reader_conn:
             @contextmanager
-            def reader(paths, *, snapshot=False):
-                assert snapshot
-                with access.reader([1], snapshot=True) as result:
+            def reader(paths):
+                with access.reader([1]) as result:
                     yield result
             monkeypatch.setattr(access, 'analytics_database_path', lambda: tmp_path/'snapshot.duckdb')
             monkeypatch.setattr(access, 'connect', lambda *args, **kwargs: reader_conn.cursor())

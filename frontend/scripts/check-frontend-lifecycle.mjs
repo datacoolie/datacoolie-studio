@@ -300,15 +300,61 @@ try {
       }
     });
   }
-  await scenario("real App metadata accepts published document and reports header warning", async ({ page, origin, json }) => {
-    await appFixtures(page, json);
-    let published = false, applies = 0;
+  function metadataWriteWorkspaces() {
     const before = workspace("old");
     before.document.sheets = { connections: { columns: [], rows: [] }, dataflows: { columns: [{ key: "name", name: "Name" }], rows: [{ name: "Old", __metadata_source_id: 10 }] }, schema_hints: { columns: [], rows: [] } };
     before.draft = structuredClone(before.document);
     before.draft.sheets.dataflows.rows[0].name = "Published";
     const after = structuredClone(before);
     after.document = structuredClone(before.draft); after.document.source.revision = { checksum: "published" }; after.draft = null; after.metadata_catalog_version = "new";
+    return { before, after };
+  }
+  await scenario("real App save uses a fresh Context read while the previous read is pending", async ({ page, origin, json }) => {
+    await appFixtures(page, json);
+    const { before, after } = metadataWriteWorkspaces();
+    let published = false, holdNextRead = false;
+    let releaseOldRead, oldReadStarted;
+    const oldReadBarrier = new Promise(resolve => { releaseOldRead = resolve; });
+    const oldReadReady = new Promise(resolve => { oldReadStarted = resolve; });
+    await page.route("**/metadata-editor-workspace", route => json(route, published ? after : before));
+    await page.route("**/metadata-write-operations/prepare", route => json(route, operation));
+    await page.route("**/metadata-write-operations/write-1/apply", route => {
+      published = true;
+      return json(route, { ...operation, state: "succeeded" });
+    });
+    await page.route("**/environments/7/context", async route => {
+      const version = published ? "new" : "old";
+      if (holdNextRead) {
+        holdNextRead = false;
+        oldReadStarted();
+        await oldReadBarrier;
+      }
+      await json(route, environmentContext(version));
+    });
+    await page.goto(`${origin}projects/3/environments/7/metadata?fixture=app`);
+    await page.waitForFunction(() => window.lifecycle.client.getQueryData(["environments", 7, "context"])?.versions.metadata_catalog === "old");
+    holdNextRead = true;
+    await page.evaluate(() => {
+      window.oldContextRefresh = window.lifecycle.client.refetchQueries({ queryKey: ["environments", 7, "context"], exact: true });
+    });
+    await oldReadReady;
+    try {
+      await page.getByRole("button", { name: "Save to source", exact: true }).click();
+      await page.getByRole("alertdialog").getByRole("button", { name: "Save to source", exact: true }).click();
+      await page.waitForFunction(() => window.lifecycle.client.getQueryData(["environments", 7, "context"])?.versions.metadata_catalog === "new");
+      const precedingResponse = page.waitForResponse(response => response.url().endsWith("/environments/7/context"));
+      releaseOldRead();
+      assert.equal((await (await precedingResponse).json()).versions.metadata_catalog, "old");
+      await page.evaluate(() => window.oldContextRefresh);
+      assert.equal(await page.evaluate(() => window.lifecycle.client.getQueryData(["environments", 7, "context"]).versions.metadata_catalog), "new");
+    } finally {
+      releaseOldRead();
+    }
+  });
+  await scenario("real App metadata accepts published document and reports header warning", async ({ page, origin, json }) => {
+    await appFixtures(page, json);
+    let published = false, applies = 0;
+    const { before, after } = metadataWriteWorkspaces();
     await page.route("**/metadata-editor-workspace", route => json(route, published ? after : before));
     await page.route("**/metadata-write-operations/prepare", route => json(route, operation));
     await page.route("**/metadata-write-operations/write-1/apply", route => { applies++; published = true; return json(route, { ...operation, state: "succeeded" }); });

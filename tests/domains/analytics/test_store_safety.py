@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 
 import duckdb
+import pyarrow as pa
 import pytest
 
 from datacoolie_studio.domains.analytics import access, contracts, schema, store
+from datacoolie_studio.domains.analytics.serving_facts import MONITORING_DATAFLOW_FACTS_TABLE
+from datacoolie_studio.domains.monitoring.metrics.v6_semantics import register_freshness_functions
 from tests.support.v6_fixture import deepcopy_v6_rows
 from tests.support.v6_records import native_record
 
@@ -42,6 +47,109 @@ def _write_dataflow(path: Path) -> None:
         json.dumps(deepcopy_v6_rows("dataflow_snapshot.json")[0]) + "\n",
         encoding="utf-8",
     )
+
+
+@pytest.mark.parametrize("fail_before_commit", [False, True])
+def test_live_publication_and_readers_share_committed_snapshots(
+    studio_paths, tmp_path, monkeypatch, fail_before_commit
+):
+    from datacoolie_studio.domains.analytics import maintenance, publication
+    from datacoolie_studio.domains.analytics_upgrade.assessment import assess_cache
+    from datacoolie_studio.domains.logs.ingestion import _analytics_cache_has_source
+
+    path = studio_paths.analytics_path
+    source_file = tmp_path / "dataflow.ndjson"
+
+    def write_stage(stage):
+        row = deepcopy_v6_rows("dataflow_snapshot.json")[0]
+        source_file.write_text(json.dumps({**row, "stage": stage}) + "\n", encoding="utf-8")
+
+    def publish():
+        batch = contracts.LogPublishBatch(dataflow_files=(_local_dataflow_descriptor(source_file),))
+        return store.publish_rows_batched(7, [batch], [], [str(source_file)], database_path=path)
+
+    def inspect(connection):
+        return (
+            connection.execute(f"SELECT generation FROM {schema.ANALYTICS_META_TABLE}").fetchone()[0],
+            connection.execute(f"SELECT stage FROM {schema.DATAFLOW_TABLE}").fetchall(),
+            connection.execute(f"SELECT stage FROM {MONITORING_DATAFLOW_FACTS_TABLE}").fetchall(),
+            connection.execute(
+                f"SELECT value, record_count FROM {schema.FILTER_VALUES_TABLE} WHERE field = 'stage'"
+            ).fetchall(),
+        )
+
+    write_stage("before")
+    assert publish()["published"]
+    write_stage("after")
+    original_publish = publication.publish_generation
+    derived_written = Event()
+    allow_commit = Event()
+
+    def pause_publication(*args, **kwargs):
+        original_publish(*args, **kwargs)
+        derived_written.set()
+        assert allow_commit.wait(15)
+        if fail_before_commit:
+            raise RuntimeError("failure after derived publication")
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        with access.reader([7], prepare_connection=register_freshness_functions) as (reader, ids, old_token):
+            assert ids == [7]
+            old = inspect(reader)
+            assert old[1:] == ([("before",)], [("before",)], [("before", 1)])
+            monkeypatch.setattr(publication, "publish_generation", pause_publication)
+            writing = worker.submit(publish)
+            try:
+                assert derived_written.wait(15), writing.result(timeout=1)
+                assert access.cache_is_ready(path)
+                assert assess_cache(path, [7]).action == "current"
+                assert _analytics_cache_has_source(7)
+                assert maintenance.cache_stats()["generation"] == old[0]
+                with access.reader([7], prepare_connection=register_freshness_functions) as (overlap, _, token):
+                    assert token == old_token
+                    assert inspect(overlap) == old
+                    overlap.register("fixture_arrow", pa.table({"value": [3]}))
+                    overlap.execute("CREATE TEMP TABLE fixture_result AS SELECT * FROM fixture_arrow")
+                    overlap.unregister("fixture_arrow")
+                    assert overlap.execute("SELECT value FROM fixture_result").fetchall() == [(3,)]
+                    assert overlap.execute(
+                        "SELECT studio_v6_freshness_classification('{}') IS NOT NULL"
+                    ).fetchone() == (True,)
+            finally:
+                allow_commit.set()
+            result = writing.result(timeout=15)
+            assert inspect(reader) == old
+            assert access.materialization_token_from_connection(reader, [7]) == old_token
+            if fail_before_commit:
+                assert not result["published"]
+                assert result["errors"][0]["message"] == "failure after derived publication"
+                with access.reader([7]) as (reopened, _, token):
+                    assert inspect(reopened) == old
+                    assert token == old_token
+                monkeypatch.setattr(publication, "publish_generation", original_publish)
+                assert worker.submit(publish).result(timeout=15)["published"]
+            else:
+                assert result["published"]
+
+            with access.reader([7]) as (fresh, _, token):
+                assert inspect(fresh) == (old[0] + 1, [("after",)], [("after",)], [("after", 1)])
+                assert token != old_token
+                with pytest.raises(duckdb.TransactionException, match="read-only"):
+                    fresh.execute(f"DELETE FROM {schema.DATAFLOW_TABLE}")
+            assert inspect(reader) == old
+
+
+def test_source_coverage_treats_damaged_publication_metadata_as_unready(studio_paths, tmp_path):
+    from datacoolie_studio.domains.logs.ingestion import _analytics_cache_has_source
+    from tests.support.monitoring_fixture import build_analytics_fixture
+
+    path = tmp_path / "damaged.duckdb"
+    build_analytics_fixture(path, source_ids=[7], dataflow_rows=2)
+    assert _analytics_cache_has_source(7, database_path=path)
+    with access.connect(path) as writer:
+        writer.execute(f"ALTER TABLE {schema.ANALYTICS_META_TABLE} DROP COLUMN build_state")
+    assert not _analytics_cache_has_source(7, database_path=path)
+    assert access.schema_rebuild_required(path)
 
 
 def test_incompatible_multisource_cache_routes_to_upgrade_owner(tmp_path: Path) -> None:

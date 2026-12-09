@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -188,7 +189,10 @@ def job_logs(
 
 
 def latest_status(
-    paths: list[EnvironmentSource], session: Session | None = None
+    paths: list[EnvironmentSource],
+    session: Session | None = None,
+    *,
+    analytics_context: tuple[Any, list[int], str] | None = None,
 ) -> dict[str, Any]:
     if session is None:
         raise ValueError("Latest Monitoring status requires a database session")
@@ -200,9 +204,9 @@ def latest_status(
     # Keep the reader fence open across cache lookup, rebuild and response
     # hydration.  A cache hit produced by an older analytics generation is
     # discarded before any codec call.
-    with analytics_reader(paths) as analytics_fence:
+    with (analytics_reader(paths) if analytics_context is None else nullcontext(analytics_context)) as analytics_fence:
         analytics_generation = analytics_fence[2]
-        input_fingerprint = _latest_runs_input_fingerprint(session, paths)
+        input_fingerprint = analytics_generation
 
         def hydrated_cached(model: Any) -> dict[str, Any] | None:
             if model is None:
@@ -233,7 +237,6 @@ def latest_status(
         with read_model_build_lock(build_key):
             # Another request may have rebuilt the entry while this request
             # waited for the lock.  Recheck it under the same fence.
-            input_fingerprint = _latest_runs_input_fingerprint(session, paths)
             cached_model = cached_read_model(
                 environment_id=environment_id,
                 model_key=LINEAGE_LATEST_RUNS,
@@ -284,8 +287,8 @@ def latest_status(
             )
 
 
-def latest_status_etag(session: Session, paths: list[EnvironmentSource]) -> str:
-    return f'"{_latest_runs_input_fingerprint(session, paths)}:{_LATEST_RUNS_PRODUCER_VERSION}"'
+def latest_status_etag(analytics_generation: str) -> str:
+    return f'"{analytics_generation}:{_LATEST_RUNS_PRODUCER_VERSION}"'
 
 
 def _latest_runs_response(
@@ -334,12 +337,6 @@ def monitoring_input_fingerprint(
         session
     )  # Core manifests belong to sync change detection, not request cache keys.
     return analytics_materialization_token(paths)
-
-
-def _latest_runs_input_fingerprint(
-    session: Session, paths: list[EnvironmentSource]
-) -> str:
-    return monitoring_input_fingerprint(session, paths)
 
 
 def _is_later(candidate: dict[str, Any], current: dict[str, Any]) -> bool:

@@ -51,10 +51,16 @@ class AnalyticsConnectionManager:
         self._active_connections = 0
         self._maintenance_active = False
 
-    def connect(self, path: Path, *, read_only: bool = False) -> ManagedDuckDBConnection:
+    def connect(
+        self, path: Path, *, read_only: bool = False, existing_only: bool = False
+    ) -> ManagedDuckDBConnection:
         with self._condition:
             while self._maintenance_active:
                 self._condition.wait()
+            if existing_only:
+                # Maintenance can remove the file while admission is blocked.
+                # Reserve a managed connection before releasing this fence.
+                path.stat()
             self._active_connections += 1
         connection = None
         try:
@@ -76,10 +82,12 @@ class AnalyticsConnectionManager:
             # analytics connection must use UTC when normalising them to
             # TIMESTAMPTZ instead of inheriting the host timezone.
             connection.execute("SET TimeZone = 'UTC'")
-        except Exception:
-            if connection is not None:
-                connection.close()
-            self.release()
+        except BaseException:
+            try:
+                if connection is not None:
+                    connection.close()
+            finally:
+                self.release()
             raise
         return ManagedDuckDBConnection(self, connection)
 

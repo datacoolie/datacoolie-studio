@@ -25,11 +25,10 @@ from datacoolie_studio.db.models import utc_now
 
 def cache_stats() -> dict[str, Any]:
     path = analytics_database_path()
-    exists = path.exists()
     stats: dict[str, Any] = {
         "path": str(path),
-        "exists": exists,
-        "size_bytes": path.stat().st_size if exists else None,
+        "exists": False,
+        "size_bytes": None,
         "scope": "studio",
         "schema_version": None,
         "generation": None,
@@ -41,10 +40,13 @@ def cache_stats() -> dict[str, Any]:
         "cached_source_ids": [],
         "resource_limits": analytics_resource_limits(),
     }
-    if not exists:
-        return stats
-    conn = access.connect(path, read_only=True)
     try:
+        conn = access.connect_read_snapshot(path)
+    except FileNotFoundError:
+        return stats
+    try:
+        stats["exists"] = True
+        stats["size_bytes"] = path.stat().st_size
         meta = cache_state.analytics_meta(conn)
         if meta is not None:
             stats.update(meta)
@@ -125,9 +127,10 @@ def source_stats(source_id: int) -> dict[str, int]:
         "filter_value_count": 0,
     }
     path = analytics_database_path()
-    if not path.exists():
+    try:
+        conn = access.connect_read_snapshot(path)
+    except FileNotFoundError:
         return stats
-    conn = access.connect(path, read_only=True)
     try:
         stats["dataflow_row_count"] = row_maintenance.table_source_row_count(
             conn,
@@ -158,14 +161,15 @@ def purge_source_ids(source_ids: list[int]) -> dict[str, int]:
             "filter_values_deleted": 0,
         }
     path = analytics_database_path()
-    if not path.exists():
-        return {
-            "dataflow_rows_deleted": 0,
-            "job_rows_deleted": 0,
-            "filter_values_deleted": 0,
-        }
     with access.analytics_maintenance_lock:
-        conn = access.connect(path)
+        try:
+            conn = access.connect(path, existing_only=True)
+        except FileNotFoundError:
+            return {
+                "dataflow_rows_deleted": 0,
+                "job_rows_deleted": 0,
+                "filter_values_deleted": 0,
+            }
         try:
             conn.execute("BEGIN TRANSACTION")
             meta = cache_state.analytics_meta(conn)

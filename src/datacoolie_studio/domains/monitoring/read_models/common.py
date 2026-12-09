@@ -46,8 +46,6 @@ _JOB_SOURCE_ONLY = frozenset(JOB_LOGICAL_COLUMNS) - frozenset(JOB_FACT_COLUMNS)
 def reader_context(
     paths: list[EnvironmentSource],
     analytics_context: AnalyticsContext | None,
-    *,
-    snapshot: bool = False,
 ) -> ContextManager[AnalyticsContext]:
     if analytics_context is not None:
         # The owner of an analytics reader prepares the shared UDF catalog
@@ -55,7 +53,7 @@ def reader_context(
         # mutating its catalog here would violate that lifecycle and can race
         # another reader on DuckDB's shared catalog.
         return nullcontext(analytics_context)
-    return analytics_reader(paths, snapshot=True) if snapshot else analytics_reader(paths)
+    return analytics_reader(paths)
 
 
 def filtered_ctes(

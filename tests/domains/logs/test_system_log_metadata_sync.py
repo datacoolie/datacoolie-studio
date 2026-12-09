@@ -10,7 +10,8 @@ from tests.support.v6_records import native_record
 
 from datacoolie_studio.db.models import EnvironmentSource, LogFileManifest
 from datacoolie_studio.db.session import create_session
-from datacoolie_studio.domains.logs import ingestion, staging
+from datacoolie_studio.domains.logs import ingestion, staging, system_logs
+from datacoolie_studio.domains.logs.file_state import revision_json
 from datacoolie_studio.domains.storage.adapters import (
     LocalStorageAdapter,
     StorageObject,
@@ -69,6 +70,66 @@ class ListingAdapter:
         self.downloads.append(uri)
         target.write_bytes(self.objects[uri])
         return self.stat(uri)
+
+
+def test_remote_system_log_preview_cleans_materialized_batches(
+    studio_project_factory, monkeypatch,
+) -> None:
+    project = studio_project_factory()
+    base = "s3://bucket/logs"
+    first, second = (
+        f"{base}/system_20261010_01020{index}_1_0_job-1.json" for index in (3, 4)
+    )
+    row = native_record({"_type": "system_log", "job_id": "job-1"})
+    content = (json.dumps(row) + "\n").encode()
+    adapter = ListingAdapter({first: content, second: content})
+    monkeypatch.setattr(system_logs, "create_storage_adapter", lambda *args, **kwargs: adapter)
+    original_materialize = adapter.materialize
+    failure = False
+    staged_targets: list[Path] = []
+
+    def materialize(uri, target, *, expected_revision):
+        assert expected_revision.provider_revision == adapter.stat(uri).provider_revision
+        revision = original_materialize(uri, target, expected_revision=expected_revision)
+        staged_targets.append(target)
+        if failure and uri == second:
+            raise OSError("simulated partial materialization")
+        return revision
+
+    monkeypatch.setattr(adapter, "materialize", materialize)
+    with create_session() as session:
+        source = EnvironmentSource(
+            environment_id=project.environment_id, source_kind="logs", uri=base,
+            storage_provider="s3", storage_auth_mode="ambient",
+        )
+        session.add(source)
+        session.flush()
+        session.add_all(
+            LogFileManifest(
+                source_id=source.id, file_uri=uri, file_kind="system_json",
+                revision_json=revision_json(adapter.stat(uri)), filename_job_id="job-1",
+                status="ok",
+            )
+            for uri in (first, second)
+        )
+        session.commit()
+
+        page = system_logs.system_log_records(session, [source], job_id="job-1", limit=1)
+        assert page["total"] == 2
+        assert [record["_file_uri"] for record in page["records"]] == [first]
+        assert page["errors"] == []
+        assert len(staged_targets) == 2
+        assert all(not target.parent.exists() for target in staged_targets)
+
+        staged_targets.clear()
+        failure = True
+        failed_page = system_logs.system_log_records(session, [source], job_id="job-1", limit=1)
+        assert failed_page["total"] == 0
+        assert failed_page["records"] == []
+        assert [file["row_count"] for file in failed_page["files"]] == [0, 0]
+        assert [error["code"] for error in failed_page["errors"]] == ["storage_read_failed"]
+        assert len(staged_targets) == 2
+        assert all(not target.parent.exists() for target in staged_targets)
 
 
 @pytest.mark.parametrize("provider", ["local", "s3"])
