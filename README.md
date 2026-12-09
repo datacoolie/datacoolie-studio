@@ -265,7 +265,16 @@ Studio is a local application without built-in authentication. Keep the default
 and its APIs to anyone who can reach that address; shared multi-user hosting
 is not supported.
 
+Studio accepts the loopback name and addresses, the listening address and the
+concrete name selected with `--host`. With a wildcard bind, use an interface
+IP address to connect. Browser writes require the same origin or a loopback
+Vite development origin. The launcher uses the direct peer address for
+loopback checks.
+
 ## Develop from source
+
+See [Studio architecture](docs/architecture.md) for code ownership, storage,
+cache, publication and trust boundaries.
 
 Run the backend directly from `src`. This assumes the active Python environment already contains the dependencies declared in `pyproject.toml`.
 

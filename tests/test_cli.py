@@ -63,6 +63,7 @@ def test_format_startup_banner_has_full_and_compact_layouts():
 
 
 def test_main_prints_compact_banner_before_starting_uvicorn(monkeypatch, capsys):
+    monkeypatch.delenv("DATACOOLIE_STUDIO_HOST", raising=False)
     monkeypatch.setattr(sys, "argv", ["datacoolie-studio", "--no-open"])
     monkeypatch.setattr(cli, "terminal_supports_wordmark", lambda stream: False)
     observed_output: list[str] = []
@@ -79,6 +80,7 @@ def test_main_prints_compact_banner_before_starting_uvicorn(monkeypatch, capsys)
 
 
 def test_no_banner_does_not_disable_server_start(monkeypatch, capsys):
+    monkeypatch.delenv("DATACOOLIE_STUDIO_HOST", raising=False)
     monkeypatch.setattr(sys, "argv", ["datacoolie-studio", "--no-banner", "--no-open"])
     started: list[tuple[tuple[object, ...], dict[str, object]]] = []
     monkeypatch.setattr(cli.uvicorn, "run", lambda *args, **kwargs: started.append((args, kwargs)))
@@ -86,10 +88,12 @@ def test_no_banner_does_not_disable_server_start(monkeypatch, capsys):
     cli.main()
 
     assert started
+    assert started[0][1]["proxy_headers"] is False
     assert capsys.readouterr().out == ""
 
 
 def test_browser_uses_display_url_and_port_zero_does_not_open(monkeypatch):
+    monkeypatch.delenv("DATACOOLIE_STUDIO_HOST", raising=False)
     monkeypatch.setattr(sys, "argv", ["datacoolie-studio", "--host", "0.0.0.0"])
     monkeypatch.setattr(cli, "terminal_supports_wordmark", lambda stream: False)
     monkeypatch.setattr(cli.uvicorn, "run", lambda *args, **kwargs: None)
@@ -194,6 +198,7 @@ def test_explicit_cli_arguments_override_environment(monkeypatch, tmp_path):
     cli.main()
 
     assert started[0][1]["host"] == "127.0.0.1"
+    assert os.environ["DATACOOLIE_STUDIO_HOST"] == "127.0.0.1"
     assert started[0][1]["port"] == 8765
     assert os.environ["DATACOOLIE_STUDIO_DATA_DIR"] == str(tmp_path / "cli-data")
     assert os.environ["DATACOOLIE_STUDIO_DATABASE_URL"] == "sqlite:///cli-workspace.db"
