@@ -19,11 +19,13 @@ v0.2.2. [PR #1](https://github.com/datacoolie/datacoolie-studio/pull/1) · [PR #
 | Frontend server state and route loading | Retained | React Query owns invalidation, cancellation and retention. Existing lazy routes, virtualized tables and the Lineage worker remain in place. |
 | Long-session query retention | Deferred | Monitoring has time-based retention and no fixed query-count cap. A short browser navigation sample cannot establish the retained heap after a long session. |
 | DuckDB setup, readiness and publication | Retained | Managed per-request connections and read transactions preserve snapshot identity and allow maintenance to drain readers. Removing readiness or generation checks would change the publication contract. |
+| Parallel Volume reason ordering | Deferred | Four-thread queries can emit the same candidate reasons in a different order. The 100K workload reproduced the ordering variation on both revisions. |
 | HTTP 304, SQLite result cache and hydration | Retained | Conditional responses skip a result when its validator matches. Reused compact evidence can still require current-generation hydration. Cache state and invalidation remain observable independently of DuckDB. |
 | Native ingestion and thread policy | Retained | Admission, revision checks and native typing serve separate correctness obligations. No new thread default or ingestion path was adopted. |
 | Scheduler concurrency and resource contention | Deferred | The loop serializes its due-source refreshes. Same-source claims, publication isolation and cooperative shutdown have regression coverage. Performance under sustained scheduler backlog and real provider I/O needs a representative deployment workload. |
 | Local HTTP trust | Resolved | Validate Host and mutation Origin before routes. The CLI and documented dev launch use direct peer addresses. Native requests, loopback IPv6 and the Vite path remain supported. |
 | Secrets, source writes and recovery | Retained | Keep OS keyring references, loopback checks on sensitive paths, provider capability checks, revision guards, backup evidence and restart reconciliation. Live cloud service behavior and desktop keyring backends are outside deterministic fixtures. |
+| CLI-to-Overview test isolation | Resolved | CLI tests restore launcher environment variables after each case. The previous leakage redirected a later Overview test to the CLI fixture's result-cache path. |
 | Enterprise authentication and shared hosting | Not Applicable | The supported model is a direct local listener for a trusted workstation user. |
 | Repository architecture and CI ownership | Resolved | The [architecture guide](architecture.md) owns the final structure and data lifecycle. Pull requests and main pushes run the platform matrix beside the Ubuntu release job. |
 
@@ -54,6 +56,27 @@ There were eight samples per smaller cell, four for Context at 1M and three
 for System Log at 1M. Reported p95 values are nearest-rank sample estimates.
 Process read counters include OS-cache traffic. The 1M read costs and deep
 page memory remain capacity limits. [Reproduction commands](../scripts/benchmarks/README.md)
+
+## Runtime and browser controls
+
+- The 10K Registry route control used equal-depth archives on one volume and
+  reversed the process order. Cold p50 was 739–745 → 675–726 ms and warm p50
+  was 90–106 → 89–92 ms. The initial four-client cells ran more slowly on the
+  candidate. These measurements qualify the one-client control and leave
+  four-client latency as a limit. Fixed-scope records matched across revisions
+  at each tested thread count.
+- File-backed result-cache and publisher probes exercised warm 200, empty 304
+  and a new ETag after commit. The 100K synthetic Freshness query reached
+  4,456 ms p50 and sampled 208 MiB of spill with a 512 MiB DuckDB budget.
+- Native ingestion at 1,024 and 10K records matched typed rows, provenance and
+  six read models at one and four threads. Reversing process order gave
+  1,018 → 1,016 ms and 2,423 → 2,353 ms p50 in the four-thread cells. This
+  did not establish a thread default across workloads.
+- In 12 interleaved Edge trials per revision, Sources cold readiness was
+  215 → 233 ms p50 and 656 → 386 ms p95. It used six API requests, about
+  231 kB of JS/CSS transfer and 5.1 MiB of sampled JS heap on both builds.
+  Lineage cold rendering was 947 → 946 ms p50 on a populated local fixture.
+  Projects warm navigation reused all fingerprinted JS/CSS.
 
 ## Verification scope
 

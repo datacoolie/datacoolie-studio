@@ -18,6 +18,15 @@ from datacoolie_studio.startup_banner import (
 )
 
 
+@pytest.fixture(autouse=True)
+def isolated_launcher_environment(monkeypatch):
+    # Register absent keys too. The launcher writes directly to os.environ.
+    for suffix in ("HOST", "PORT", "DATA_DIR", "DATABASE_URL", "RESULT_CACHE_URL"):
+        name = f"DATACOOLIE_STUDIO_{suffix}"
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+
+
 @pytest.mark.parametrize(
     ("host", "port", "expected"),
     (
@@ -63,7 +72,6 @@ def test_format_startup_banner_has_full_and_compact_layouts():
 
 
 def test_main_prints_compact_banner_before_starting_uvicorn(monkeypatch, capsys):
-    monkeypatch.delenv("DATACOOLIE_STUDIO_HOST", raising=False)
     monkeypatch.setattr(sys, "argv", ["datacoolie-studio", "--no-open"])
     monkeypatch.setattr(cli, "terminal_supports_wordmark", lambda stream: False)
     observed_output: list[str] = []
@@ -80,7 +88,6 @@ def test_main_prints_compact_banner_before_starting_uvicorn(monkeypatch, capsys)
 
 
 def test_no_banner_does_not_disable_server_start(monkeypatch, capsys):
-    monkeypatch.delenv("DATACOOLIE_STUDIO_HOST", raising=False)
     monkeypatch.setattr(sys, "argv", ["datacoolie-studio", "--no-banner", "--no-open"])
     started: list[tuple[tuple[object, ...], dict[str, object]]] = []
     monkeypatch.setattr(cli.uvicorn, "run", lambda *args, **kwargs: started.append((args, kwargs)))
@@ -93,7 +100,6 @@ def test_no_banner_does_not_disable_server_start(monkeypatch, capsys):
 
 
 def test_browser_uses_display_url_and_port_zero_does_not_open(monkeypatch):
-    monkeypatch.delenv("DATACOOLIE_STUDIO_HOST", raising=False)
     monkeypatch.setattr(sys, "argv", ["datacoolie-studio", "--host", "0.0.0.0"])
     monkeypatch.setattr(cli, "terminal_supports_wordmark", lambda stream: False)
     monkeypatch.setattr(cli.uvicorn, "run", lambda *args, **kwargs: None)
@@ -138,9 +144,6 @@ def test_storage_arguments_configure_the_selected_environment(monkeypatch, tmp_p
             "--no-open",
         ],
     )
-    monkeypatch.delenv("DATACOOLIE_STUDIO_DATA_DIR", raising=False)
-    monkeypatch.delenv("DATACOOLIE_STUDIO_DATABASE_URL", raising=False)
-    monkeypatch.delenv("DATACOOLIE_STUDIO_RESULT_CACHE_URL", raising=False)
     monkeypatch.setattr(cli.uvicorn, "run", lambda *args, **kwargs: None)
 
     cli.main()
