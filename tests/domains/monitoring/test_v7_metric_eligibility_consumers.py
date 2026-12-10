@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 from datacoolie_studio.domains.monitoring.metrics.aggregates import sum_observed
-from datacoolie_studio.domains.monitoring.metrics.performance_projections import (
+from tests.support.monitoring_reference.performance_projections import (
     _performance_page,
 )
-from datacoolie_studio.domains.monitoring.metrics.volume_projections import _volume_page
+from tests.support.monitoring_reference.volume_projections import _volume_page
 
 
 def test_observed_mode_sums_known_values_without_applicability_markers() -> None:

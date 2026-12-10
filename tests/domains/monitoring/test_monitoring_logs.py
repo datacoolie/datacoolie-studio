@@ -13,7 +13,7 @@ from datacoolie_studio.domains.monitoring.metrics.investigation import (
     enrich_dataflow_run_for_investigation as _enrich_dataflow_run_for_investigation,
     phase_duration_summary as _phase_duration_summary,
 )
-from datacoolie_studio.domains.monitoring.metrics.maintenance_projections import _maintenance_upstream_dataflows
+from tests.support.monitoring_reference.maintenance_projections import _maintenance_upstream_dataflows
 from datacoolie_studio.domains.monitoring.query_service import dataflow_logs, job_logs
 
 from tests.domains.monitoring.monitoring_test_support import (

@@ -15,35 +15,29 @@ export function useEnvironmentSourcesQuery({
   environmentId,
   enabled,
 }: EnvironmentSourcesQueryOptions) {
-  return useQuery({
-    queryKey: environmentId
-      ? environmentQueryKeys.sources(environmentId)
-      : ["environments", "no-sources"],
-    queryFn: ({ signal }) => fetchEnvironmentSources(environmentId!, signal),
-    enabled: environmentId !== null && enabled,
-    staleTime: 0,
-    refetchInterval: (current) =>
-      sourceSyncStatusPollInterval(current.state.data?.statuses ?? {}),
-    refetchIntervalInBackground: false,
-    refetchOnWindowFocus: false,
-    refetchOnReconnect: "always",
-  });
+  return useSourcesQuery({ environmentId, enabled }, "full");
 }
-
-type EnvironmentLogSourcesSummaryQueryOptions = {
-  environmentId: number | null;
-  enabled: boolean;
-};
 
 export function useDiagnosticsLogSourcesQuery({
   environmentId,
   enabled,
-}: EnvironmentLogSourcesSummaryQueryOptions) {
+}: EnvironmentSourcesQueryOptions) {
+  return useSourcesQuery({ environmentId, enabled }, "logs-summary");
+}
+
+function useSourcesQuery(
+  { environmentId, enabled }: EnvironmentSourcesQueryOptions,
+  view: "full" | "logs-summary",
+) {
+  const logsOnly = view === "logs-summary";
+  const sourceKey = environmentId ? environmentQueryKeys.sources(environmentId) : null;
   return useQuery({
-    queryKey: environmentId
-      ? [...environmentQueryKeys.sources(environmentId), "logs-summary"]
-      : ["environments", "no-log-sources-summary"],
-    queryFn: ({ signal }) => fetchEnvironmentLogSourcesSummary(environmentId!, signal),
+    queryKey: sourceKey
+      ? (logsOnly ? [...sourceKey, view] : sourceKey)
+      : ["environments", logsOnly ? "no-log-sources-summary" : "no-sources"],
+    queryFn: ({ signal }) => logsOnly
+      ? fetchEnvironmentLogSourcesSummary(environmentId!, signal)
+      : fetchEnvironmentSources(environmentId!, signal),
     enabled: environmentId !== null && enabled,
     staleTime: 0,
     refetchInterval: (current) =>

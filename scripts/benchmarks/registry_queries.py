@@ -1339,7 +1339,7 @@ def _run_route_diagnostics(arguments: argparse.Namespace) -> dict[str, Any]:
 
     async def measure() -> None:
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://registry-diagnostic.local",
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1",
         ) as client:
             async def request(index: int, repeat: int, client_index: int) -> None:
                 params = {

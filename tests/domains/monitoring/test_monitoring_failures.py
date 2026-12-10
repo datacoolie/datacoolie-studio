@@ -4,7 +4,7 @@ from __future__ import annotations
 from datacoolie_studio.domains.monitoring.metrics.investigation import (
     enrich_dataflow_run_for_investigation as _enrich_dataflow_run_for_investigation,
 )
-from datacoolie_studio.domains.monitoring.metrics.failures_projections import _error_category, _failures_page
+from tests.support.monitoring_reference.failures_projections import _error_category, _failures_page
 
 
 def test_error_category_rules_prefer_clear_patterns_and_fallback_to_other():

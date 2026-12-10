@@ -15,6 +15,7 @@ from starlette.types import Scope
 
 from datacoolie_studio import __version__
 from datacoolie_studio.api.v1 import api_router
+from datacoolie_studio.core.local_http import DEVELOPMENT_ORIGINS, LocalHTTPMiddleware
 from datacoolie_studio.core.request_timing import RequestTiming
 from datacoolie_studio.db.session import create_session, init_db
 from datacoolie_studio.domains.analytics.errors import AnalyticsRebuildRequired
@@ -95,11 +96,12 @@ app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=1)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
+    allow_origins=DEVELOPMENT_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(LocalHTTPMiddleware)
 
 
 @app.exception_handler(AnalyticsRebuildRequired)

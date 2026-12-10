@@ -18,6 +18,40 @@ permissions:
   contents: read
 
 jobs:
+  platform-smoke:
+    if: ${{ inputs.ref == '' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+        python: ["3.11", "3.12"]
+        exclude:
+          - os: ubuntu-24.04
+            python: "3.11"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install locked smoke dependencies
+        run: |
+          python -m pip install uv
+          python -m uv sync --locked --extra dev
+
+      - name: Verify local runtime boundaries
+        run: >-
+          python -m uv run --no-sync python -m pytest
+          tests/test_cli.py tests/test_main.py tests/core/test_config.py
+          tests/domains/analytics/test_store_safety.py
+          tests/domains/freshness/test_freshness_service.py
+          tests/domains/logs/test_system_logs.py
+
   # Release verification includes the full backend suite; run it once on 3.11.
   release:
     # The locked Playwright browser installer supports Ubuntu 24.04.

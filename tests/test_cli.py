@@ -18,6 +18,15 @@ from datacoolie_studio.startup_banner import (
 )
 
 
+@pytest.fixture(autouse=True)
+def isolated_launcher_environment(monkeypatch):
+    # Register absent keys too. The launcher writes directly to os.environ.
+    for suffix in ("HOST", "PORT", "DATA_DIR", "DATABASE_URL", "RESULT_CACHE_URL"):
+        name = f"DATACOOLIE_STUDIO_{suffix}"
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+
+
 @pytest.mark.parametrize(
     ("host", "port", "expected"),
     (
@@ -86,6 +95,7 @@ def test_no_banner_does_not_disable_server_start(monkeypatch, capsys):
     cli.main()
 
     assert started
+    assert started[0][1]["proxy_headers"] is False
     assert capsys.readouterr().out == ""
 
 
@@ -134,9 +144,6 @@ def test_storage_arguments_configure_the_selected_environment(monkeypatch, tmp_p
             "--no-open",
         ],
     )
-    monkeypatch.delenv("DATACOOLIE_STUDIO_DATA_DIR", raising=False)
-    monkeypatch.delenv("DATACOOLIE_STUDIO_DATABASE_URL", raising=False)
-    monkeypatch.delenv("DATACOOLIE_STUDIO_RESULT_CACHE_URL", raising=False)
     monkeypatch.setattr(cli.uvicorn, "run", lambda *args, **kwargs: None)
 
     cli.main()
@@ -194,6 +201,7 @@ def test_explicit_cli_arguments_override_environment(monkeypatch, tmp_path):
     cli.main()
 
     assert started[0][1]["host"] == "127.0.0.1"
+    assert os.environ["DATACOOLIE_STUDIO_HOST"] == "127.0.0.1"
     assert started[0][1]["port"] == 8765
     assert os.environ["DATACOOLIE_STUDIO_DATA_DIR"] == str(tmp_path / "cli-data")
     assert os.environ["DATACOOLIE_STUDIO_DATABASE_URL"] == "sqlite:///cli-workspace.db"

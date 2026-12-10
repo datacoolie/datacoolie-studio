@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from collections.abc import Generator, Iterator
 from contextlib import ExitStack, closing
-from datetime import datetime, timezone
+from datetime import datetime
 from heapq import nsmallest
 from operator import itemgetter
 from pathlib import Path
@@ -19,7 +19,11 @@ from datacoolie_studio.domains.credentials.store import (
 )
 from datacoolie_studio.domains.logs import file_state, staging as log_staging
 from datacoolie_studio.domains.logs import batching
-from datacoolie_studio.domains.logs.reader import SystemLogScanStats, read_system_log_file
+from datacoolie_studio.domains.logs.reader import (
+    SystemLogScanStats,
+    read_system_log_file,
+    system_log_time_key,
+)
 from datacoolie_studio.domains.logs.system_log_selection import (
     filename_job_candidates,
     system_log_manifests,
@@ -59,6 +63,11 @@ def system_log_records(
     errors: list[dict[str, str]] = []
     file_counts: dict[int, int] = {}
     total = 0
+    prefix_size = max(1, offset + limit)
+    # A second selection is cheap for the first two pages. For a deep offset,
+    # keep the original single global selection instead of sorting large file
+    # prefixes twice.
+    bound_file_page = offset <= limit
 
     with closing(_materialized_files(session, files, sources, errors, secret_store)) as materialized:
         def matching_records() -> Iterator[tuple[_RecordSortKey, dict[str, Any], LogFileManifest]]:
@@ -66,7 +75,7 @@ def system_log_records(
             for manifest, read_uri in materialized:
                 try:
                     scan_stats = SystemLogScanStats()
-                    file_rows, _, file_errors = read_system_log_file(
+                    file_rows, file_total, file_errors = read_system_log_file(
                         read_uri,
                         job_id=job_id,
                         log_session_id=log_session_id,
@@ -77,19 +86,19 @@ def system_log_records(
                         include_dataflow_logs=include_dataflow_logs,
                         level=level,
                         q=q,
-                        limit=None,
-                        offset=0,
+                        limit=prefix_size if bound_file_page else None,
                         scan_stats=scan_stats,
                         filename_job_ids=filename_job_candidates(manifest),
+                        chronological=bound_file_page,
                     )
                     file_counts[manifest.id] = scan_stats.admitted_records
                     for item in file_errors:
                         item["uri"] = manifest.file_uri
                     errors.extend(file_errors)
+                    total += file_total
                     source_id, file_uri = manifest.source_id, manifest.file_uri
                     for row in file_rows:
                         key = _record_sort_key(row, source_id, file_uri)
-                        total += 1
                         yield key, row, manifest
                     # Release this file before allocating the next file's rows.
                     del file_rows
@@ -102,9 +111,9 @@ def system_log_records(
                         }
                     )
 
-        # Scan every selected file for exact totals and errors, while retaining
-        # only the prefix needed for the global page beyond the current file.
-        page = nsmallest(max(1, offset + limit), matching_records(), key=itemgetter(0))
+        # A row outside its file's prefix cannot enter the global prefix.
+        # Only a fully admitted file contributes candidates.
+        page = nsmallest(prefix_size, matching_records(), key=itemgetter(0))
 
     return {
         "records": [
@@ -239,14 +248,12 @@ def _manifest_size(manifest: LogFileManifest) -> int:
         return 0
 
 
-_RecordSortKey = tuple[bool, datetime, int, str, int]
+_RecordSortKey = tuple[bool, datetime | None, int, str, int]
 
 
 def _record_sort_key(row: dict[str, Any], source_id: int, file_uri: str) -> _RecordSortKey:
-    timestamp = parse_utc_datetime(row.get("ts") or row.get("timestamp"))
     return (
-        timestamp is None,
-        timestamp or datetime.max.replace(tzinfo=timezone.utc),
+        *system_log_time_key(row),
         source_id,
         file_uri,
         row["_record_line"],

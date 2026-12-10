@@ -4,7 +4,7 @@ from copy import deepcopy
 
 import pytest
 
-from datacoolie_studio.domains.monitoring.metrics.freshness_projections import (
+from tests.support.monitoring_reference.freshness_projections import (
     _freshness_dataflow_registry,
     _latest_skipped_streaks_by_dataflow,
 )

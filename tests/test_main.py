@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from threading import Event
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -130,6 +131,51 @@ def test_unknown_api_path_does_not_fall_through_to_spa():
 
     assert response.status_code == 404
     assert response.json() == {"detail": "Not found"}
+
+
+@pytest.mark.parametrize("host", ["untrusted.example", "localhost:65536", "[invalid]", "localhost, localhost"])
+def test_local_http_rejects_untrusted_or_invalid_host(host):
+    client = TestClient(app, base_url="http://127.0.0.1:8765")
+    assert client.get("/health", headers={"Host": host}).status_code == 400
+
+
+@pytest.mark.parametrize("base_url", ["http://localhost", "http://[::1]:8765", "http://192.0.2.1:8765"])
+def test_local_http_accepts_direct_listener_authorities(base_url):
+    async def get_health():
+        # Starlette's synchronous test transport splits IPv6 authorities on
+        # their first colon. HTTPX supplies the real bracketed Host header.
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base_url) as client:
+            return await client.get("/health")
+
+    assert asyncio.run(get_health()).status_code == 200
+
+
+@pytest.mark.parametrize("headers", [
+    {"Origin": "http://127.0.0.1:4123"},
+    {"Origin": "null"},
+    {"Origin": "http://127.0.0.1:8765/"},
+    {"Sec-Fetch-Site": "same-site"},
+    {"Sec-Fetch-Site": "cross-site"},
+    [("Origin", "http://127.0.0.1:8765"), ("Origin", "http://other.example")],
+    [("Host", "127.0.0.1:8765"), ("Host", "other.example")],
+])
+def test_local_http_rejected_mutations_leave_workspace_unchanged(studio_paths, headers):
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        response = client.post("/api/v1/projects", headers=headers, json={"name": "blocked"})
+        assert response.status_code == (400 if isinstance(headers, list) and headers[0][0] == "Host" else 403)
+        assert client.get("/api/v1/projects").json() == []
+
+
+@pytest.mark.parametrize("headers", [
+    {},
+    {"Origin": "http://127.0.0.1:80"},
+    {"Origin": "http://localhost:5173", "Sec-Fetch-Site": "cross-site"},
+])
+def test_local_http_allows_native_same_origin_and_vite_mutations(studio_paths, headers):
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        response = client.post("/api/v1/projects", headers=headers, json={"name": "allowed"})
+        assert response.status_code == 200
+        assert [project["name"] for project in client.get("/api/v1/projects").json()] == ["allowed"]
 
 
 @pytest.mark.parametrize(

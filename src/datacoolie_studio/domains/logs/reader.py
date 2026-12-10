@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import date, datetime
+from heapq import nsmallest
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-from datacoolie_studio.core.time import utc_datetime_sort_key
+from datacoolie_studio.core.time import parse_utc_datetime, utc_datetime_sort_key
 from datacoolie_studio.domains.analytics.log_contract import admit_log_record
 from datacoolie_studio.domains.analytics.errors import AnalyticsSchemaIncompatibleError
 from datacoolie_studio.domains.logs.contracts import (
@@ -183,7 +184,7 @@ def iter_system_log_lines(
                 yield SystemLogLine(
                     line_number=line_number,
                     raw=raw,
-                    row=_json_ready(value),
+                    row=value,
                 )
     except OSError as exc:
         yield SystemLogLine(
@@ -273,53 +274,62 @@ def read_system_log_file(
     offset: int = 0,
     scan_stats: SystemLogScanStats | None = None,
     filename_job_ids: tuple[str, ...] = (),
+    chronological: bool = False,
 ) -> tuple[list[dict[str, Any]], int, list[dict[str, str]]]:
-    rows: list[dict[str, Any]] = []
+    """Read a file atomically, optionally retaining only its chronological page."""
     errors: list[dict[str, str]] = []
     fatal = False
     admitted_records = 0
-    filename_mismatch_reported = False
-    for item in iter_system_log_lines(file_uri):
-        if item.diagnostic is not None:
-            errors.append({
-                str(key): str(value)
-                for key, value in item.diagnostic.items()
-                if key != "line" or value is not None
-            })
-            if item.fatal:
-                fatal = True
-                break
-            continue
-        if item.row is None:
-            continue
-        admitted_records += 1
-        if not filename_mismatch_reported and not record_matches_filename(
-            item.row, filename_job_ids
-        ):
-            errors.append({
-                "uri": file_uri,
-                "line": str(item.line_number),
-                "message": "System log record job identity differs from its filename",
-                "code": "system_log_filename_identity_mismatch",
-            })
-            filename_mismatch_reported = True
-        if not system_log_record_matches(
-            item.row,
-            job_id=job_id,
-            log_session_id=log_session_id,
-            log_session_scope=log_session_scope,
-            dataflow_id=dataflow_id,
-            dataflow_run_id=dataflow_run_id,
-            event_name=event_name,
-            include_dataflow_logs=include_dataflow_logs,
-            level=level,
-            q=q,
-        ):
-            continue
-        row = dict(item.row)
-        row["raw_record_json"] = item.raw.rstrip(b"\r\n").decode("utf-8")
-        row["_record_line"] = item.line_number
-        rows.append(row)
+    total = 0
+
+    def matching_lines() -> Iterator[SystemLogLine]:
+        nonlocal fatal, admitted_records, total
+        filename_mismatch_reported = False
+        for item in iter_system_log_lines(file_uri):
+            if item.diagnostic is not None:
+                errors.append({
+                    str(key): str(value)
+                    for key, value in item.diagnostic.items()
+                    if key != "line" or value is not None
+                })
+                if item.fatal:
+                    fatal = True
+                    return
+                continue
+            if item.row is None:
+                continue
+            admitted_records += 1
+            if not filename_mismatch_reported and not record_matches_filename(item.row, filename_job_ids):
+                errors.append({
+                    "uri": file_uri,
+                    "line": str(item.line_number),
+                    "message": "System log record job identity differs from its filename",
+                    "code": "system_log_filename_identity_mismatch",
+                })
+                filename_mismatch_reported = True
+            if system_log_record_matches(
+                item.row,
+                job_id=job_id,
+                log_session_id=log_session_id,
+                log_session_scope=log_session_scope,
+                dataflow_id=dataflow_id,
+                dataflow_run_id=dataflow_run_id,
+                event_name=event_name,
+                include_dataflow_logs=include_dataflow_logs,
+                level=level,
+                q=q,
+            ):
+                total += 1
+                yield item
+
+    if not chronological:
+        rows = [_system_log_payload(item) for item in matching_lines()]
+    elif limit is None:
+        rows = [_system_log_payload(item) for item in sorted(matching_lines(), key=_system_log_line_key)]
+    else:
+        selected = nsmallest(max(1, offset + limit), matching_lines(), key=_system_log_line_key)
+        rows = [_system_log_payload(item) for item in selected]
+
     if fatal:
         # A malformed current record invalidates the physical file as a unit;
         # callers must never present a prefix as a complete preview.
@@ -328,10 +338,27 @@ def read_system_log_file(
         return [], 0, errors
     if scan_stats is not None:
         scan_stats.admitted_records = admitted_records
-    total = len(rows)
-    if limit is None:
-        return rows[offset:], total, errors
-    return rows[offset : offset + limit], total, errors
+    end = None if limit is None else offset + limit
+    return rows[offset:end], total, errors
+
+
+def _system_log_payload(item: SystemLogLine) -> dict[str, Any]:
+    assert item.row is not None
+    return {
+        **item.row,
+        "raw_record_json": item.raw.rstrip(b"\r\n").decode("utf-8"),
+        "_record_line": item.line_number,
+    }
+
+
+def system_log_time_key(row: dict[str, Any]) -> tuple[bool, datetime | None]:
+    timestamp = parse_utc_datetime(row.get("ts") or row.get("timestamp"))
+    return timestamp is None, timestamp
+
+
+def _system_log_line_key(item: SystemLogLine) -> tuple[bool, datetime | None, int]:
+    assert item.row is not None
+    return (*system_log_time_key(item.row), item.line_number)
 
 
 def system_log_record_matches(

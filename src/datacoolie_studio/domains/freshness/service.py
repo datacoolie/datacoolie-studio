@@ -3,13 +3,15 @@ from __future__ import annotations
 import json
 import hashlib
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import groupby, islice
+from operator import itemgetter
 from types import SimpleNamespace
 from typing import Any
 
-from sqlalchemy import Row, literal, select, union_all
+from sqlalchemy import literal, select, union_all
 from sqlalchemy.orm import Session
 
 from datacoolie_studio.core.time import epoch_value_to_nanoseconds
@@ -34,6 +36,12 @@ FRESHNESS_ORDER = {
 
 
 @dataclass(frozen=True)
+class _LogManifestSummary:
+    revision: dict[str, Any] | None
+    last_seen_at: datetime | None
+
+
+@dataclass(frozen=True)
 class EnvironmentContextState:
     environment: Environment
     project: Project
@@ -42,7 +50,8 @@ class EnvironmentContextState:
     observations: dict[int, SourceObservation]
     metadata_materializations: dict[int, MetadataMaterialization]
     code_materializations: dict[int, CodeArtifactMaterialization]
-    manifest_rows: dict[int, list[Row]]
+    log_summaries: dict[int, _LogManifestSummary]
+    operations_version: str | None
     mappings: list[ProjectReferenceMapping]
 
 
@@ -88,7 +97,7 @@ def source_freshness_statuses(
                 CodeArtifactMaterialization.materialized_at,
             ).where(CodeArtifactMaterialization.source_id.in_(code_ids))
         )
-    manifest_rows: dict[int, list[SimpleNamespace]] = defaultdict(list)
+    manifest_rows: dict[int, list[tuple[str | None, datetime | None]]] = defaultdict(list)
     log_ids = [source.id for source in sources if source.source_kind == "logs"]
     if log_ids:
         cache_queries.append(
@@ -103,10 +112,7 @@ def source_freshness_statuses(
         for row in session.execute(union_all(*cache_queries)).mappings():
             if row["source_kind"] == "logs":
                 manifest_rows[int(row["source_id"])].append(
-                    SimpleNamespace(
-                        revision_json=row["source_revision_json"],
-                        last_seen_at=row["materialized_at"],
-                    )
+                    (row["source_revision_json"], row["materialized_at"])
                 )
                 continue
             materialization = SimpleNamespace(
@@ -125,14 +131,14 @@ def source_freshness_statuses(
             observation=observations.get(source.id),
             metadata_materialization=metadata_materializations.get(source.id),
             code_materialization=code_materializations.get(source.id),
-            manifest_rows=manifest_rows.get(source.id, []),
+            log_summary=_summarize_log_manifests(manifest_rows[source.id]) if source.id in manifest_rows else None,
         )
         items[source.id] = item
     return items, observations
 
 
 def environment_context(session: Session, environment_id: int) -> dict[str, Any]:
-    state = _load_environment_context_state(session, environment_id)
+    state = _load_environment_context_state(session, environment_id, include_operations_version=True)
     freshness = _freshness_from_state(state)
     return {
         "schema_version": "environment-context.v1",
@@ -170,7 +176,12 @@ def metadata_catalog_version(
     return metadata_catalog_revision(session, source_ids=[source.id for source in sources])
 
 
-def _load_environment_context_state(session: Session, environment_id: int) -> EnvironmentContextState:
+def _load_environment_context_state(
+    session: Session,
+    environment_id: int,
+    *,
+    include_operations_version: bool = False,
+) -> EnvironmentContextState:
     environment = session.get(Environment, environment_id)
     if environment is None:
         raise LookupError(f"Environment not found: {environment_id}")
@@ -200,22 +211,12 @@ def _load_environment_context_state(session: Session, environment_id: int) -> En
     code_materializations = _structural_materializations(
         session, CodeArtifactMaterialization, [source.id for source in sources if source.source_kind == "code"],
     )
-    manifest_rows: dict[int, list[Row]] = defaultdict(list)
-    log_ids = [source.id for source in sources if source.source_kind == "logs"]
-    if log_ids:
-        for row in session.execute(
-            select(
-                LogFileManifest.source_id,
-                LogFileManifest.id,
-                LogFileManifest.revision_json,
-                LogFileManifest.row_count,
-                LogFileManifest.status,
-                LogFileManifest.last_seen_at,
-            )
-            .where(LogFileManifest.source_id.in_(log_ids))
-            .order_by(LogFileManifest.source_id, LogFileManifest.id)
-        ):
-            manifest_rows[row.source_id].append(row)
+    log_summaries, operations_version = _log_manifest_context(
+        session,
+        [source.id for source in sources if source.source_kind == "logs"],
+        observations,
+        include_operations_version=include_operations_version,
+    )
     mappings = list(session.scalars(
         select(ProjectReferenceMapping)
         .where(ProjectReferenceMapping.project_id == environment.project_id)
@@ -229,9 +230,112 @@ def _load_environment_context_state(session: Session, environment_id: int) -> En
         observations=observations,
         metadata_materializations=metadata_materializations,
         code_materializations=code_materializations,
-        manifest_rows=dict(manifest_rows),
+        log_summaries=log_summaries,
+        operations_version=operations_version,
         mappings=mappings,
     )
+
+
+_MANIFEST_BATCH_SIZE = 2048
+
+
+def _log_manifest_context(
+    session: Session,
+    log_ids: list[int],
+    observations: dict[int, SourceObservation],
+    *,
+    include_operations_version: bool,
+) -> tuple[dict[int, _LogManifestSummary], str | None]:
+    digest = hashlib.sha256(b'{"payload":[') if include_operations_version else None
+    if not log_ids:
+        return {}, _fingerprint([]) if digest is not None else None
+
+    statement = (
+        select(
+            LogFileManifest.source_id,
+            LogFileManifest.id,
+            LogFileManifest.revision_json,
+            LogFileManifest.row_count,
+            LogFileManifest.status,
+            LogFileManifest.last_seen_at,
+        )
+        .where(LogFileManifest.source_id.in_(log_ids))
+        .order_by(LogFileManifest.source_id, LogFileManifest.id)
+        .execution_options(yield_per=_MANIFEST_BATCH_SIZE)
+    )
+
+    def revision_rows(rows: Iterator, source_id: int) -> Iterator[tuple[str | None, datetime | None]]:
+        if digest is None:
+            for row in rows:
+                yield row[2], row[-1]
+            return
+
+        # Preserve the existing canonical JSON byte stream without retaining
+        # the full manifest array, or materializing the full digest input.
+        digest.update(b'{"manifests":[')
+        comma = b""
+        while batch := list(islice(rows, _MANIFEST_BATCH_SIZE)):
+            records = [row[1:] for row in batch]
+            digest.update(comma + _canonical_json(records)[1:-1].encode("utf-8"))
+            comma = b","
+            for _, revision_json, _, _, last_seen_at in records:
+                yield revision_json, last_seen_at
+        observation = observations.get(source_id)
+        fields = _canonical_json({
+            "pending_changes": observation.pending_changes if observation else None,
+            "revision": observation.observed_revision_json if observation else None,
+            "source_id": source_id,
+            "status": observation.last_outcome if observation else None,
+        })
+        digest.update(b"]," + fields[1:].encode("utf-8"))
+
+    summaries = {}
+    with session.execute(statement) as result:
+        groups = groupby(result, key=itemgetter(0))
+        current_id, current_rows = next(groups, (None, iter(())))
+        for index, source_id in enumerate(log_ids):
+            if digest is not None and index:
+                digest.update(b",")
+            rows = current_rows if current_id == source_id else iter(())
+            summaries[source_id] = _summarize_log_manifests(revision_rows(rows, source_id))
+            if current_id == source_id:
+                current_id, current_rows = next(groups, (None, iter(())))
+
+    if digest is None:
+        return summaries, None
+    digest.update(b'],"version":1}')
+    return summaries, digest.hexdigest()
+
+
+def _summarize_log_manifests(
+    rows: Iterable[tuple[str | None, datetime | None]],
+) -> _LogManifestSummary:
+    count = 0
+    max_mtime = None
+    last_seen = None
+
+    def sizes() -> Iterator[int]:
+        nonlocal count, max_mtime, last_seen
+        for revision_json, last_seen_at in rows:
+            count += 1
+            seen = _as_utc(last_seen_at)
+            if seen is not None and (last_seen is None or seen > last_seen):
+                last_seen = seen
+            revision = _json_or_none(revision_json)
+            if revision:
+                mtime = epoch_value_to_nanoseconds(revision.get("mtime_ns"))
+                if mtime is not None and (max_mtime is None or mtime > max_mtime):
+                    max_mtime = mtime
+                yield revision.get("size") or 0
+
+    total_size = sum(sizes())
+    revision = {
+        "object_type": "directory",
+        "file_count": count,
+        "max_mtime_ns": max_mtime,
+        "total_size": total_size,
+    } if count else None
+    return _LogManifestSummary(revision, last_seen)
 
 
 def _freshness_from_state(state: EnvironmentContextState) -> dict[str, Any]:
@@ -241,7 +345,7 @@ def _freshness_from_state(state: EnvironmentContextState) -> dict[str, Any]:
             observation=state.observations.get(source.id),
             metadata_materialization=state.metadata_materializations.get(source.id),
             code_materialization=state.code_materializations.get(source.id),
-            manifest_rows=state.manifest_rows.get(source.id, []),
+            log_summary=state.log_summaries.get(source.id),
         )
         for source in state.sources
     ]
@@ -271,6 +375,7 @@ def _freshness_from_state(state: EnvironmentContextState) -> dict[str, Any]:
 
 
 def _dependency_versions(state: EnvironmentContextState) -> dict[str, str]:
+    assert state.operations_version is not None
     return {
         "source_registry": _fingerprint([
             {
@@ -295,20 +400,7 @@ def _dependency_versions(state: EnvironmentContextState) -> dict[str, str]:
             [source for source in state.sources if source.source_kind == "code"],
             state.code_materializations,
         ),
-        "operations": _fingerprint([
-            {
-                "source_id": source.id,
-                "revision": state.observations.get(source.id).observed_revision_json if state.observations.get(source.id) else None,
-                "status": state.observations.get(source.id).last_outcome if state.observations.get(source.id) else None,
-                "pending_changes": state.observations.get(source.id).pending_changes if state.observations.get(source.id) else None,
-                "manifests": [
-                    (row.id, row.revision_json, row.row_count, row.status, row.last_seen_at)
-                    for row in state.manifest_rows.get(source.id, [])
-                ],
-            }
-            for source in state.sources
-            if source.source_kind == "logs"
-        ]),
+        "operations": state.operations_version,
         "reference_mappings": _fingerprint([
             {
                 "id": mapping.id,
@@ -341,8 +433,11 @@ def _catalog_version_for_sources(
 
 
 def _fingerprint(payload: Any) -> str:
-    canonical = json.dumps({"version": 1, "payload": payload}, sort_keys=True, separators=(",", ":"), default=str)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return hashlib.sha256(_canonical_json({"version": 1, "payload": payload}).encode("utf-8")).hexdigest()
+
+
+def _canonical_json(payload: Any) -> str:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
 
 
 def _source_freshness(
@@ -351,7 +446,7 @@ def _source_freshness(
     observation: SourceObservation | None,
     metadata_materialization: MetadataMaterialization | None,
     code_materialization: CodeArtifactMaterialization | None,
-    manifest_rows: Sequence[Row | SimpleNamespace],
+    log_summary: _LogManifestSummary | None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     stored_revision = (
         _json_or_none(observation.observed_revision_json)
@@ -365,7 +460,7 @@ def _source_freshness(
             source,
             metadata_materialization=None,
             code_materialization=None,
-            manifest_rows=[],
+            log_summary=None,
         ) or checked_at
         return {
             "source_id": source.id,
@@ -385,7 +480,7 @@ def _source_freshness(
         observation,
         metadata_materialization=metadata_materialization,
         code_materialization=code_materialization,
-        manifest_rows=manifest_rows,
+        log_summary=log_summary,
     )
     cache_revision = _cache_revision(source, materialized_revision)
     observed_revision = _observed_revision(source, stored_revision)
@@ -395,7 +490,7 @@ def _source_freshness(
         source,
         metadata_materialization=metadata_materialization,
         code_materialization=code_materialization,
-        manifest_rows=manifest_rows,
+        log_summary=log_summary,
     )
     status = _source_status(observation, cache_revision)
     return {
@@ -419,30 +514,18 @@ def _materialized_revision(
     *,
     metadata_materialization: MetadataMaterialization | None,
     code_materialization: CodeArtifactMaterialization | None,
-    manifest_rows: Sequence[Row | SimpleNamespace],
+    log_summary: _LogManifestSummary | None,
 ) -> dict[str, Any] | None:
     if source.source_kind == "metadata":
         return _json_or_none(metadata_materialization.source_revision_json) if metadata_materialization else None
     if source.source_kind == "logs":
-        if not manifest_rows:
-            return (
-                _json_or_none(observation.observed_revision_json)
-                if observation and observation.last_outcome != "error"
-                else None
-            )
-        revisions = [_json_or_none(row.revision_json) for row in manifest_rows]
-        revisions = [revision for revision in revisions if revision]
-        mtime_values = [
-            epoch_value_to_nanoseconds(revision.get("mtime_ns"))
-            for revision in revisions
-        ]
-        mtime_values = [value for value in mtime_values if value is not None]
-        return {
-            "object_type": "directory",
-            "file_count": len(manifest_rows),
-            "max_mtime_ns": max(mtime_values, default=None),
-            "total_size": sum((revision.get("size") or 0 for revision in revisions), start=0),
-        }
+        if log_summary is not None and log_summary.revision is not None:
+            return log_summary.revision
+        return (
+            _json_or_none(observation.observed_revision_json)
+            if observation and observation.last_outcome != "error"
+            else None
+        )
     if source.source_kind == "code":
         return _json_or_none(code_materialization.source_revision_json) if code_materialization else None
     return None
@@ -537,7 +620,7 @@ def _cache_synced_at(
     *,
     metadata_materialization: Any | None,
     code_materialization: Any | None,
-    manifest_rows: Sequence[Row | SimpleNamespace],
+    log_summary: _LogManifestSummary | None,
 ) -> datetime | None:
     if source.last_successful_sync_at:
         return _as_utc(source.last_successful_sync_at)
@@ -554,9 +637,7 @@ def _cache_synced_at(
             else None
         )
     if source.source_kind == "logs":
-        return _max_datetime(
-            [_as_utc(getattr(row, "last_seen_at", None)) for row in manifest_rows]
-        )
+        return log_summary.last_seen_at if log_summary else None
     return None
 
 

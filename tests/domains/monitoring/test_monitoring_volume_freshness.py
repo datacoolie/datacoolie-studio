@@ -11,8 +11,8 @@ from datacoolie_studio.domains.monitoring.metrics.investigation import (
     is_lakehouse_destination as _is_lakehouse_destination,
     watermark_classification as _watermark_classification,
 )
-from datacoolie_studio.domains.monitoring.metrics.freshness_projections import _freshness_page
-from datacoolie_studio.domains.monitoring.metrics.volume_projections import _volume_page
+from tests.support.monitoring_reference.freshness_projections import _freshness_page
+from tests.support.monitoring_reference.volume_projections import _volume_page
 
 
 _MISSING = object()

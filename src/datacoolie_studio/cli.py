@@ -68,6 +68,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    os.environ["DATACOOLIE_STUDIO_HOST"] = args.host
     if args.data_dir is not None:
         os.environ["DATACOOLIE_STUDIO_DATA_DIR"] = str(args.data_dir)
     if args.database_url is not None:
@@ -92,5 +93,6 @@ def main() -> None:
         host=args.host,
         port=args.port,
         reload=args.reload,
+        proxy_headers=False,
         log_level="info",
     )

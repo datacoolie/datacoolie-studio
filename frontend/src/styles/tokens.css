@@ -8,7 +8,6 @@
 :root {
   /* Brand + accent — "Data Control Surface": teal/cyan on a cool data canvas */
   --color-brand: #08111f;
-  --color-brand-2: #0e1a2e;
   --color-accent: #089b8f;
   --color-accent-strong: #08756e;
   --color-accent-muted: #2dd4bf;
@@ -16,12 +15,10 @@
   --color-accent-soft-strong: #b9eee7;
   --color-accent-ink: #03201d;
   --color-discovery: #7c3aed;
-  --color-discovery-soft: #f0eafe;
   --gradient-accent: linear-gradient(135deg, #2dd4bf 0%, #06b6d4 100%);
   --gradient-brand: linear-gradient(135deg, #2dd4bf 0%, #06b6d4 100%);
 
   /* Focus rings */
-  --ring-accent: 0 0 0 3px rgba(8, 155, 143, 0.28);
   --ring-accent-soft: 0 0 0 3px rgba(8, 155, 143, 0.14);
 
   /* Surfaces (light canvas) */
@@ -29,7 +26,6 @@
   --color-surface: #ffffff;
   --color-surface-muted: #f7f9fc;
   --color-surface-sunken: #eef3f8;
-  --color-surface-raised: #ffffff;
   --color-surface-grid: #e8eef6;
 
   /* Asset stage surfaces shared by inventory rows and lineage nodes */
@@ -83,9 +79,7 @@
   --space-2: 8px;
   --space-3: 12px;
   --space-4: 16px;
-  --space-5: 20px;
   --space-6: 24px;
-  --space-8: 32px;
   --space-10: 40px;
 
   /* Radius */
@@ -124,5 +118,4 @@
 
   /* Motion */
   --transition-fast: 120ms ease;
-  --transition-base: 180ms ease;
 }

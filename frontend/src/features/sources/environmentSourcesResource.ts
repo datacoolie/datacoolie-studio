@@ -18,12 +18,7 @@ export async function fetchEnvironmentSources(environmentId: number, signal?: Ab
     sqlSources: workspace.sql_sources,
     logBasePaths: workspace.log_sources,
     codeArtifacts: workspace.code_artifacts,
-    statuses: Object.fromEntries(
-      workspace.statuses.map((status) => [
-        `${status.source_kind}:${status.source_id}`,
-        status,
-      ]),
-    ),
+    statuses: indexStatuses(workspace.statuses),
   };
 }
 
@@ -42,11 +37,13 @@ export async function fetchEnvironmentLogSourcesSummary(
     sqlSources: [],
     logBasePaths: summary.log_sources,
     codeArtifacts: [],
-    statuses: Object.fromEntries(
-      summary.statuses.map((status) => [
-        `${status.source_kind}:${status.source_id}`,
-        status,
-      ]),
-    ),
+    statuses: indexStatuses(summary.statuses),
   };
+}
+
+function indexStatuses(statuses: SourceSyncStatus[]): Record<string, SourceSyncStatus> {
+  return Object.fromEntries(statuses.map((status) => [
+    `${status.source_kind}:${status.source_id}`,
+    status,
+  ]));
 }
